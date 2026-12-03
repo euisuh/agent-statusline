@@ -9,5 +9,7 @@ jobs:
         run: shellcheck -S error statusline.*.sh tests/test.sh
       - name: python syntax
         run: python3 -m py_compile codex_quota.py
+      - name: Python unit tests
+        run: python3 -m unittest discover -s tests -p "test_*.py"
       - name: sample-input test
         run: bash tests/test.sh
