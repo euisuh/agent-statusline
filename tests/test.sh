@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Feeds sample statusline JSON on stdin; checks exit code and key fields. Needs bash and jq.
-set -eu
+set -euo pipefail
 cd "$(dirname "$0")/.."
-export HOME="$(mktemp -d)"  # isolate from the real ~/.claude
+HOME=$(mktemp -d)  # isolate from the real ~/.claude
+export HOME
+trap 'rm -rf "$HOME"' EXIT
 sample='{"model":{"display_name":"Sonnet 4.6"},"context_window":{"used_percentage":58,"context_window_size":200000},"cost":{"total_cost_usd":0.123,"total_duration_ms":724000},"workspace":{"current_dir":"/tmp","project_dir":"/tmp"},"rate_limits":{"five_hour":{"used_percentage":37,"resets_at":1999999999},"seven_day":{"used_percentage":14,"resets_at":1999999999}}}'
 strip() { sed $'s/\x1b\\[[0-9;]*m//g'; }
 fail=0

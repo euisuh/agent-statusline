@@ -1,10 +1,26 @@
 name: ci
 on: [push, pull_request]
+permissions:
+  contents: read
 jobs:
   check:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Install missing macOS tools
+        if: runner.os == 'macOS'
+        run: |
+          command -v jq >/dev/null || brew install jq
+          command -v shellcheck >/dev/null || brew install shellcheck
+          command -v timeout >/dev/null || command -v gtimeout >/dev/null || brew install coreutils
+      - name: Generate German UTF-8 locale
+        if: runner.os == 'Linux'
+        run: sudo locale-gen de_DE.UTF-8
       - name: shellcheck (errors only)
         run: shellcheck -S error statusline.*.sh tests/test.sh
       - name: python syntax
@@ -13,3 +29,7 @@ jobs:
         run: python3 -m unittest discover -s tests -p "test_*.py"
       - name: sample-input test
         run: bash tests/test.sh
+      - name: Large worktree benchmark
+        run: python3 tests/test_renderers.py --benchmark --large-worktree --max-ms 1000
+      - name: Large usage log benchmark
+        run: python3 tests/test_renderers.py --benchmark --large-usage-log --max-ms 1000

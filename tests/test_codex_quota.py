@@ -1,14 +1,21 @@
+from email.message import Message
 import io
 import json
 from pathlib import Path
 import socket
 import sys
+import time
 import tempfile
 import unittest
+import urllib.request
+from urllib.error import HTTPError
+from urllib.response import addinfourl
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import codex_quota
+
+ORIGINAL_BUILD_OPENER = urllib.request.build_opener
 
 
 class CodexQuotaTests(unittest.TestCase):
@@ -16,19 +23,20 @@ class CodexQuotaTests(unittest.TestCase):
         temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(temp_dir.cleanup)
         self.cache_file = Path(temp_dir.name) / "cache.json"
-        auth_file = Path(temp_dir.name) / "auth.json"
-        auth_file.write_text(json.dumps({
+        self.auth_file = Path(temp_dir.name) / "auth.json"
+        self.auth_file.write_text(json.dumps({
             "tokens": {"access_token": "t", "account_id": "a"},
         }))
         paths = patch.multiple(
             codex_quota,
             CACHE_FILE=str(self.cache_file),
-            AUTH_FILE=str(auth_file),
+            AUTH_FILE=str(self.auth_file),
         )
         paths.start()
         self.addCleanup(paths.stop)
-        http = patch("codex_quota.urllib.request.urlopen")
-        self.urlopen = http.start()
+        http = patch("codex_quota.urllib.request.build_opener")
+        self.opener = http.start()
+        self.urlopen = self.opener.return_value.open
         self.addCleanup(http.stop)
         self.response = self.urlopen.return_value.__enter__.return_value
 
@@ -87,7 +95,112 @@ class CodexQuotaTests(unittest.TestCase):
         self.assertEqual(set(error), {"error"})
         self.assertIsInstance(error["error"], str)
         self.assertTrue(error["error"])
+        self.assertNotIn("fixture-value", output.getvalue())
         self.assertFalse(self.cache_file.exists())
+
+    def test_incomplete_windows_are_unavailable(self):
+        for incomplete in ({"reset_at": 123}, {"used_percent": None},
+                           {"used_percent": "0"}, {"used_percent": False},
+                           {"used_percent": float("inf")}, {"used_percent": -1},
+                           ["unexpected"]):
+            for window in ("primary", "secondary"):
+                with self.subTest(window=window, incomplete=incomplete):
+                    windows = dict.fromkeys(("primary", "secondary"), {"used_percent": 0})
+                    windows[window] = incomplete
+                    self.response.read.return_value = json.dumps({
+                        "rate_limit": {f"{key}_window": value for key, value in windows.items()},
+                    }).encode()
+                    result = codex_quota.fetch_quota()
+                    self.assertFalse(result[f"has_{window}"])
+                    other = "secondary" if window == "primary" else "primary"
+                    self.assertTrue(result[f"has_{other}"])
+                    self.assertEqual(result[f"{other}_pct"], 0)
+
+    def test_redirect_is_rejected_before_target_request(self):
+        class SimulatedHTTPS(urllib.request.HTTPSHandler):
+            def https_open(self, request):
+                requests.append(request)
+                headers = Message()
+                headers["Location"] = "https://other.invalid/usage"
+                response = addinfourl(io.BytesIO(), headers, request.full_url, 302)
+                response.msg = "Found"
+                return response
+
+        requests = []
+        opener = ORIGINAL_BUILD_OPENER(
+            codex_quota.NoRedirect(), SimulatedHTTPS(), urllib.request.ProxyHandler({})
+        )
+        self.opener.return_value = opener
+        with self.assertRaises(HTTPError) as error:
+            codex_quota.fetch_quota()
+        self.addCleanup(error.exception.close)
+        self.assertEqual(error.exception.code, 302)
+        self.assertEqual([request.full_url for request in requests], [codex_quota.API_URL])
+
+    def test_malformed_authorization_is_sanitized(self):
+        token = "fixture-value"
+        self.auth_file.write_text(json.dumps({
+            "tokens": {"access_token": token + "\r\n", "account_id": "a"},
+        }))
+        self.assert_failure(ValueError)
+        self.urlopen.assert_not_called()
+
+    def test_transport_error_is_sanitized(self):
+        self.urlopen.side_effect = ValueError("header contained fixture-value")
+        self.assert_failure(ValueError)
+
+    def test_cache_requires_matching_account_and_nonnegative_age(self):
+        now = time.time()
+        for account, timestamp, expected in [
+            ("a", now - 1, True),
+            ("b", now - 1, False),
+            ("a", now + 60, False),
+            ("a", now - 600, False),
+        ]:
+            with self.subTest(account=account, timestamp=timestamp):
+                self.cache_file.write_text(json.dumps({
+                    "_account_id": account, "_cached_at": timestamp,
+                }))
+                self.assertEqual(codex_quota.load_cache("a") is not None, expected)
+
+    def test_failure_backoff_skips_next_refresh(self):
+        self.urlopen.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            codex_quota.quota(background=False)
+        with patch.object(codex_quota.subprocess, "Popen") as worker:
+            self.assertIsNone(codex_quota.quota(background=True))
+        worker.assert_not_called()
+        self.urlopen.assert_called_once()
+
+    def test_background_refresh_hands_off_lock_and_detaches_io(self):
+        import fcntl
+        import os
+
+        inherited = []
+
+        def launch(args, **kwargs):
+            self.assertEqual(args[1], "-I")
+            self.assertTrue(kwargs["start_new_session"])
+            for stream in ("stdin", "stdout", "stderr"):
+                self.assertEqual(kwargs[stream], codex_quota.subprocess.DEVNULL)
+            inherited.append(os.dup(kwargs["pass_fds"][0]))
+            self.addCleanup(os.close, inherited[-1])
+
+        with patch.object(codex_quota.subprocess, "Popen", side_effect=launch) as worker:
+            self.assertIsNone(codex_quota.quota(background=True))
+            self.assertIsNone(codex_quota.quota(background=True))
+            worker.assert_called_once()
+            fcntl.flock(inherited[0], fcntl.LOCK_UN)
+        self.urlopen.assert_not_called()
+
+    def test_failed_atomic_replace_preserves_cache(self):
+        self.cache_file.write_text("original")
+        with patch.object(codex_quota.os, "replace", side_effect=OSError):
+            with self.assertRaises(OSError):
+                codex_quota.write_cache(self.cache_file, {})
+        self.assertEqual(self.cache_file.read_text(), "original")
+        self.assertEqual(sorted(path.name for path in self.cache_file.parent.iterdir()),
+                         ["auth.json", "cache.json"])
 
     def test_timeouts(self):
         for exception_type in (TimeoutError, socket.timeout):

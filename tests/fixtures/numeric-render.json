@@ -1,0 +1,16 @@
+{
+  "model": {"display_name": "Claude 한é"},
+  "context_window": {"used_percentage": 58.0, "context_window_size": 200000.0},
+  "cost": {
+    "total_cost_usd": 0.123,
+    "total_duration_ms": 120000.0,
+    "total_lines_added": 2E+0,
+    "total_lines_removed": 1.0
+  },
+  "workspace": {"current_dir": "missing/한"},
+  "rate_limits": {
+    "five_hour": {"used_percentage": 37.0, "resets_at": 2.00000012E+9},
+    "seven_day": {"used_percentage": 14.0, "resets_at": 2000000000.5}
+  },
+  "session_name": "fixture"
+}

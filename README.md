@@ -77,9 +77,49 @@ Sonnet 4.6 | [#######-----]  58%/200k | $0.123 | 12m04s
 
 ## Tests
 
-`bash tests/test.sh` feeds sample and empty JSON to both scripts and checks the
-exit code and key fields. CI also runs `shellcheck -S error` on the scripts.
-Warnings at the default severity are not yet fixed.
+Run the same checks as CI from the repo root.
+
+```sh
+bash tests/test.sh
+python3 -m unittest discover -s tests -p 'test_*.py'
+shellcheck -S error statusline.*.sh tests/test.sh
+python3 -m py_compile codex_quota.py
+```
+
+The terminal regression harness in `tests/test_renderers.py` runs both variants
+with an isolated home, a fixed clock, and offline quota fixtures. It checks
+terminal controls, workspace paths, countdowns, Git status failures, and
+display-cell budgets at 60, 80, and 120 columns for the sample fixture.
+`tests/fixtures/` contains raw JSON inputs and ANSI-stripped snapshots for both
+layouts. Keep decimal and exponent spellings in the JSON fixtures to exercise
+jq's number handling. The width estimator covers the fixture characters. Widths
+can vary by terminal for other emoji sequences and ambiguous-width characters.
+CI runs these checks on Linux and macOS.
+
+Run `python3 tests/test_renderers.py --benchmark` to measure median and maximum
+latency over 20 empty-input renders per variant. Add `--max-ms 500` to fail if
+any render exceeds 500 ms. Use `--large-worktree` to include Git status in a
+temporary repository with 50,000 untracked files in one directory. CI allows
+1,000 ms per render for this scenario. Use `--large-usage-log` to time a cold
+render and 20 cached renders per variant against 100,000 usage records.
+For this scenario, `--max-ms` applies to cached renders, with a 1,000 ms
+budget in CI. All benchmarks run offline.
+
+## Git status
+
+Git inspection is off by default. To enable it for a trusted repository, set
+`STATUSLINE_TRUSTED_WORKSPACE` in the environment that launches Claude Code.
+Use the physical path to the worktree root, as printed by `pwd -P` there.
+
+```sh
+STATUSLINE_TRUSTED_WORKSPACE=/absolute/path/to/trusted/repo claude
+```
+
+Both variants inspect Git only when the workspace resolves to that exact root.
+This requires Git 2.36 or newer and a `timeout` or `gtimeout` command with
+fractional seconds and `-k` support. Git runs with filesystem monitors disabled.
+An untracked directory counts as one entry. If Git fails, exceeds 250 ms, or
+returns more than 1,000 status lines, the renderer shows `git unknown`.
 
 ## Install
 
@@ -136,8 +176,15 @@ Recommended values:
 - `60` - good default for quota, cost, and git state
 - `120` - quieter if you only need occasional updates
 
-Monthly spend is cached for up to 60 seconds so short refresh intervals do not
-rescan the full Claude usage log every render.
+Both variants read monthly spend from `~/.claude/usage.jsonl`. They sum
+finite, nonnegative numeric costs for the current month and hide monthly spend
+when a scan encounters malformed JSON. Dollar amounts use a decimal point
+regardless of locale.
+
+Both variants share a monthly spend cache for up to 60 seconds. An absolute
+`XDG_CACHE_HOME` sets its base directory, with `~/.cache` as the fallback.
+The renderers compute spend directly if the `agent-statusline` cache
+directory is unavailable, is a symlink, or lacks owner-only permissions.
 
 The ASCII statusline renders placeholder quota rows when Claude has not provided
 rate-limit data yet. After the next refresh, those placeholders are replaced
@@ -154,7 +201,7 @@ if the script is missing or errors, LINE4 is simply not rendered.
 
 ### Setup
 
-Copy the script to `~/.claude/`:
+Copy or update the helper in `~/.claude/` alongside either statusline variant:
 
 ```sh
 cp codex_quota.py ~/.claude/codex_quota.py
@@ -172,12 +219,17 @@ with this shape:
 }
 ```
 
-The access token is a bearer token from the ChatGPT backend. The script hits
-`https://chatgpt.com/backend-api/codex/usage` and caches the result for
-5 minutes to avoid hammering the API on every statusline refresh.
+The helper queries `https://chatgpt.com/backend-api/codex/usage` and rejects
+redirects. The statusline uses a quota sample for up to five minutes and
+calculates countdowns from reset timestamps on each render. On a cache miss,
+one background worker has up to ten seconds to refresh the sample. A failed
+attempt backs off for one minute from the start of the attempt. Cache entries
+are matched to the signed-in account.
 
-If `~/.codex/auth.json` is absent or the token is expired, the script exits
-non-zero and LINE4 is hidden until credentials are restored.
+LINE4 appears on the next render after a successful refresh. It stays hidden
+while quota data is unavailable or the installed helper predates background
+refresh support. Only available quota windows are shown.
+Each window needs a numeric usage percentage between 0 and 100.
 
 ## Restore
 
