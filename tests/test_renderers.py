@@ -18,6 +18,7 @@ RENDERERS = sorted(ROOT.glob("statusline.*.sh"))
 FIXTURES = Path(__file__).resolve().with_name("fixtures")
 SGR = re.compile(r"\x1b\[[0-9;]*m")
 NOW = 2_000_000_000
+GIT_ENV = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
 
 
 def cells(text):
@@ -32,7 +33,7 @@ def cells(text):
 
 class TerminalFixture:
     def __init__(self, directory):
-        self.home = Path(directory)
+        self.home = Path(directory).resolve()
         self.claude = self.home / ".claude"
         self.claude.mkdir()
         self.clock = self.home / "date"
@@ -48,10 +49,11 @@ class TerminalFixture:
             f"def render_cached():\n    print({payload!r})\n"
         )
 
-    def render(self, renderer, payload, columns=80):
-        env = dict(os.environ, HOME=str(self.home), COLUMNS=str(columns),
+    def render(self, renderer, payload, columns=80, trusted=None):
+        env = dict(GIT_ENV, HOME=str(self.home), COLUMNS=str(columns),
                    PATH=f'{self.home}{os.pathsep}{os.environ["PATH"]}',
-                   LC_ALL="C", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+                   LC_ALL="C", XDG_CACHE_HOME=str(self.home / ".cache"),
+                   STATUSLINE_TRUSTED_WORKSPACE=str(trusted or ""))
         result = subprocess.run(
             ["bash", str(renderer)],
             input=payload if isinstance(payload, str) else json.dumps(payload), encoding="utf-8",
@@ -75,8 +77,7 @@ class RendererTests(unittest.TestCase):
         workspace = self.terminal.home / "proj\\c\n\x1b[31m\x85\n"
         workspace.mkdir()
         # The workspace parser must retain the raw path for Git while cleaning its label.
-        env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
-        subprocess.run(["git", "init", "-q", "-b", "fixture", str(workspace)], env=env, check=True)
+        subprocess.run(["git", "init", "-q", "-b", "fixture", str(workspace)], env=GIT_ENV, check=True)
         payload = {
             "model": {"display_name": "Claude Demo\\033[31m\x07"},
             "workspace": {"current_dir": str(workspace)},
@@ -84,7 +85,7 @@ class RendererTests(unittest.TestCase):
         }
         for renderer in RENDERERS:
             with self.subTest(renderer=renderer.name):
-                lines = self.terminal.render(renderer, payload)
+                lines = self.terminal.render(renderer, payload, trusted=workspace)
                 self.assertEqual(len(lines), 3)
                 self.assertIn(r"Demo\033[31m?", lines[0])
                 self.assertIn(r"proj\c??[31m??", lines[1])
@@ -125,6 +126,7 @@ class RendererTests(unittest.TestCase):
                     self.assertIn("#keep-me", workspace)
 
     def test_git_status_failure_is_unknown(self):
+        (self.terminal.home / ".git").mkdir()
         git = self.terminal.home / "git"
         git.write_text(
             '#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/git-calls"\n'
@@ -137,12 +139,13 @@ class RendererTests(unittest.TestCase):
             with self.subTest(renderer=renderer.name):
                 calls = self.terminal.home / "git-calls"
                 calls.write_text("")
-                workspace = self.terminal.render(renderer, payload)[1]
+                workspace = self.terminal.render(renderer, payload, trusted=self.terminal.home)[1]
                 self.assertTrue(workspace.endswith("(git unknown)"), workspace)
                 self.assertNotIn("partial", workspace)
                 self.assertRegex(calls.read_text(), r"\A[^\n]+ status --porcelain=v2 [^\n]+\n\Z")
 
     def test_git_porcelain_records(self):
+        (self.terminal.home / ".git").mkdir()
         git = self.terminal.home / "git"
         git.write_text(
             "#!/bin/sh\ncat <<'EOF'\n"
@@ -154,10 +157,44 @@ class RendererTests(unittest.TestCase):
         payload = {"workspace": {"current_dir": str(self.terminal.home)}}
         for renderer in RENDERERS:
             with self.subTest(renderer=renderer.name):
-                line = self.terminal.render(renderer, payload)[1]
+                line = self.terminal.render(renderer, payload, trusted=self.terminal.home)[1]
                 self.assertIn("1234567", line)
                 self.assertRegex(line, r"[\^↑]2[v↓]3")
                 self.assertRegex(line, r"(\+3 ~2 \?1|●3staged ✎2changed \?1new)")
+
+    def test_git_requires_matching_trust_and_disables_fsmonitor(self):
+        home = self.terminal.home
+        (home / ".git").mkdir()
+        git = home / "git"
+        git.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/git-calls"\n'
+                       'printf "# branch.head fixture\\n"\n')
+        git.chmod(0o755)
+        calls = home / "git-calls"
+        payload = {"workspace": {"current_dir": str(home)}}
+        for renderer in RENDERERS:
+            with self.subTest(renderer=renderer.name):
+                for trusted in (None, home / "other"):
+                    self.assertNotIn("fixture", self.terminal.render(renderer, payload, trusted=trusted)[1])
+                    self.assertFalse(calls.exists())
+                self.assertIn("fixture", self.terminal.render(renderer, payload, trusted=home)[1])
+                args = calls.read_text().splitlines()
+                self.assertIn("core.fsmonitor=false", args)
+                self.assertIn("--untracked-files=normal", args)
+                calls.unlink()
+
+    def test_slow_and_oversized_git_status_is_unknown(self):
+        home = self.terminal.home
+        (home / ".git").mkdir()
+        git = home / "git"
+        payload = {"workspace": {"current_dir": str(home)}}
+        for command in ("trap '' TERM; exec sleep 30", "yes '? new' | head -n 1500"):
+            git.write_text(f'#!/bin/sh\nprintf "# branch.head partial\\n"\n{command}\n')
+            git.chmod(0o755)
+            for renderer in RENDERERS:
+                with self.subTest(renderer=renderer.name, command=command):
+                    line = self.terminal.render(renderer, payload, trusted=home)[1]
+                    self.assertTrue(line.endswith("(git unknown)"), line)
+                    self.assertNotIn("partial", line)
 
     def test_numeric_type_and_range_validation(self):
         payload = {
@@ -259,18 +296,31 @@ class RendererTests(unittest.TestCase):
                     self.assertEqual(cells(lines[1]), 15 if renderer.name.startswith("statusline.ascii") else 14)
 
 
-def benchmark(samples, max_ms):
+def benchmark(samples, max_ms, large_worktree=False):
     exceeded = False
     with tempfile.TemporaryDirectory() as directory:
         fixture = TerminalFixture(directory)
+        payload = {}
+        trusted = None
+        if large_worktree:
+            trusted = fixture.home / "worktree"
+            subprocess.run(["git", "init", "-q", str(trusted)], env=GIT_ENV, check=True)
+            untracked = trusted / "untracked"
+            untracked.mkdir()
+            for index in range(50_000):
+                (untracked / str(index)).touch()
+            payload = {"workspace": {"current_dir": str(trusted)}}
         for renderer in RENDERERS:
             durations = []
             for _ in range(samples):
                 started = time.perf_counter()
-                fixture.render(renderer, {})
+                lines = fixture.render(renderer, payload, trusted=trusted)
                 durations.append((time.perf_counter() - started) * 1000)
+                if large_worktree and not re.search(r"\?1(?:new)?$", lines[1].rstrip()):
+                    raise AssertionError(f"Expected one untracked directory, got {lines[1]!r}")
             slowest = max(durations)
-            print(f"{renderer.name} ({samples} runs): median {statistics.median(durations):.1f} ms, "
+            scenario = "50,000 untracked files" if large_worktree else "empty input"
+            print(f"{renderer.name} ({samples} runs, {scenario}): median {statistics.median(durations):.1f} ms, "
                   f"max {slowest:.1f} ms")
             if max_ms is not None and slowest > max_ms:
                 print(f"{renderer.name} exceeded the {max_ms:g} ms budget", file=sys.stderr)
@@ -282,10 +332,11 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--benchmark"]:
         parser = argparse.ArgumentParser()
         parser.add_argument("--benchmark", action="store_true")
+        parser.add_argument("--large-worktree", action="store_true")
         parser.add_argument("--max-ms", type=float, help="maximum latency per render in milliseconds")
         args = parser.parse_args()
         if args.max_ms is not None and not 0 < args.max_ms < float("inf"):
             parser.error("--max-ms must be positive and finite")
-        sys.exit(benchmark(20, args.max_ms))
+        sys.exit(benchmark(20, args.max_ms, args.large_worktree))
     else:
         unittest.main()

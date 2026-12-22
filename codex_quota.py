@@ -58,6 +58,14 @@ def write_cache(path, data):
             os.unlink(file.name)
 
 
+def available_window(window):
+    if isinstance(window, dict):
+        percent = window.get("used_percent")
+        if type(percent) in (int, float) and 0 <= percent <= 100:
+            return window
+    return {}
+
+
 def fetch_quota(credentials=None):
     token, account_id = credentials or read_credentials()
 
@@ -75,10 +83,8 @@ def fetch_quota(credentials=None):
 
     sampled_at = time.time()
     rl = raw.get("rate_limit", {})
-    # API sends explicit `null` for a window with no data, not a missing key —
-    # `.get(key, {})` doesn't catch that, only `or {}` does.
-    pw = rl.get("primary_window") or {}
-    sw = rl.get("secondary_window") or {}
+    pw = available_window(rl.get("primary_window"))
+    sw = available_window(rl.get("secondary_window"))
 
     result = {
         "_cached_at": sampled_at,

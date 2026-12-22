@@ -94,12 +94,29 @@ display-cell budgets at 60, 80, and 120 columns for the sample fixture.
 layouts. Keep decimal and exponent spellings in the JSON fixtures to exercise
 jq's number handling. The width estimator covers the fixture characters. Widths
 can vary by terminal for other emoji sequences and ambiguous-width characters.
-When Git status fails for a workspace, the renderer displays `git unknown`.
+CI runs these checks on Linux and macOS.
 
 Run `python3 tests/test_renderers.py --benchmark` to measure median and maximum
 latency over 20 empty-input renders per variant. Add `--max-ms 500` to fail if
-any render exceeds 500 ms. Choose a budget for the machine running the check.
-The benchmark makes no network requests.
+any render exceeds 500 ms. Use `--large-worktree` to include Git status in a
+temporary repository with 50,000 untracked files in one directory. CI allows
+1,000 ms per render for this scenario. Both benchmarks run offline.
+
+## Git status
+
+Git inspection is off by default. To enable it for a trusted repository, set
+`STATUSLINE_TRUSTED_WORKSPACE` in the environment that launches Claude Code.
+Use the physical path to the worktree root, as printed by `pwd -P` there.
+
+```sh
+STATUSLINE_TRUSTED_WORKSPACE=/absolute/path/to/trusted/repo claude
+```
+
+Both variants inspect Git only when the workspace resolves to that exact root.
+This requires Git 2.36 or newer and a `timeout` or `gtimeout` command with
+fractional seconds and `-k` support. Git runs with filesystem monitors disabled.
+An untracked directory counts as one entry. If Git fails, exceeds 250 ms, or
+returns more than 1,000 status lines, the renderer shows `git unknown`.
 
 ## Install
 
@@ -202,6 +219,7 @@ are matched to the signed-in account.
 LINE4 appears on the next render after a successful refresh. It stays hidden
 while quota data is unavailable or the installed helper predates background
 refresh support. Only available quota windows are shown.
+Each window needs a numeric usage percentage between 0 and 100.
 
 ## Restore
 

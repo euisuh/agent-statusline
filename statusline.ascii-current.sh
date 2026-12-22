@@ -148,7 +148,7 @@ else
 fi
 
 # ── Git Info ─────────────────────────────────────────────
-GIT_DIR="${CWD:-$PROJECT_DIR}"
+GIT_WORKSPACE="${CWD:-$PROJECT_DIR}"
 GIT_BRANCH=""
 GIT_STAGED=0
 GIT_UNSTAGED=0
@@ -157,9 +157,18 @@ GIT_AHEAD=0
 GIT_BEHIND=0
 GIT_STATE=none
 
-if [ -d "$GIT_DIR" ]; then
-  if GIT_STATUS=$(LC_ALL=C git -C "$GIT_DIR" --no-optional-locks status \
-    --porcelain=v2 --branch --ahead-behind --untracked-files=all 2>&1); then
+if [ -n "${STATUSLINE_TRUSTED_WORKSPACE:-}" ] && [ -d "$GIT_WORKSPACE" ] &&
+   (CDPATH= cd -P -- "$GIT_WORKSPACE" >/dev/null 2>&1 &&
+    [ "$PWD" = "$STATUSLINE_TRUSTED_WORKSPACE" ] && { [ -d .git ] || [ -f .git ]; }); then
+  if GIT_STATUS=$(
+    set -o pipefail
+    unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
+    GIT_TIMEOUT=$(command -v gtimeout || command -v timeout) || exit 1
+    LC_ALL=C "$GIT_TIMEOUT" -k 0.1s 0.25s git -C "$STATUSLINE_TRUSTED_WORKSPACE" \
+      --no-optional-locks -c core.fsmonitor=false status \
+      --porcelain=v2 --branch --ahead-behind --untracked-files=normal 2>&1 |
+      awk 'NR > 1000 {exit 1} {print}'
+  ) 2>/dev/null; then
     GIT_STATE=ok
     GIT_OID=""
     while IFS= read -r line; do

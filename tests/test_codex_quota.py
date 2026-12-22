@@ -98,6 +98,24 @@ class CodexQuotaTests(unittest.TestCase):
         self.assertNotIn("fixture-value", output.getvalue())
         self.assertFalse(self.cache_file.exists())
 
+    def test_incomplete_windows_are_unavailable(self):
+        for incomplete in ({"reset_at": 123}, {"used_percent": None},
+                           {"used_percent": "0"}, {"used_percent": False},
+                           {"used_percent": float("inf")}, {"used_percent": -1},
+                           ["unexpected"]):
+            for window in ("primary", "secondary"):
+                with self.subTest(window=window, incomplete=incomplete):
+                    windows = dict.fromkeys(("primary", "secondary"), {"used_percent": 0})
+                    windows[window] = incomplete
+                    self.response.read.return_value = json.dumps({
+                        "rate_limit": {f"{key}_window": value for key, value in windows.items()},
+                    }).encode()
+                    result = codex_quota.fetch_quota()
+                    self.assertFalse(result[f"has_{window}"])
+                    other = "secondary" if window == "primary" else "primary"
+                    self.assertTrue(result[f"has_{other}"])
+                    self.assertEqual(result[f"{other}_pct"], 0)
+
     def test_redirect_is_rejected_before_target_request(self):
         class SimulatedHTTPS(urllib.request.HTTPSHandler):
             def https_open(self, request):
