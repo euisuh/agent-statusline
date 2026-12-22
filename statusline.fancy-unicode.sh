@@ -88,7 +88,7 @@ RL7D_RESET="${FIELDS[13]:-}"
 
 # ── Derived Values ───────────────────────────────────────
 # Format cost
-COST_FMT=$(printf "%.3f" "$COST" 2>/dev/null || echo "0.000")
+COST_FMT=$(LC_ALL=C awk -v cost="$COST" 'BEGIN { printf "%.3f", cost }')
 
 # Format duration
 DURATION_SEC=$(( DURATION_MS / 1000 ))
@@ -382,29 +382,70 @@ if [ -n "$RL7D_PCT" ]; then
 fi
 
 # ── Monthly spend from ~/.claude/usage.jsonl ─────────────
+sum_monthly_spend() {
+  local total
+  total=$(jq -nRe --arg month "$THIS_MONTH" '
+    def valid_cost: type == "number" and isfinite and (isnan | not) and . >= 0;
+    reduce inputs as $line (0;
+      (try ($line | fromjson) catch
+        . as $error | if ($line | test("^\\s*$")) then {} else error($error) end) as $record
+      | if ($record | type) != "object" then error("Expected a usage record")
+        elif ($record.timestamp | type == "string" and startswith($month)) then
+          . + ($record | if .costUSD | valid_cost then .costUSD
+                         elif .cost_usd | valid_cost then .cost_usd else 0 end)
+        else . end)
+    | select(valid_cost)
+  ' "$USAGE_FILE" 2>/dev/null) || return 1
+  LC_ALL=C awk -v cost="$total" 'BEGIN { printf "%.3f", cost }'
+}
+
+monthly_spend() (
+  local cache_root="${XDG_CACHE_HOME:-}" cache_dir mode total temp version stamp month cost
+  [[ "$cache_root" = /* ]] || cache_root="$HOME/.cache"
+  cache_dir="$cache_root/agent-statusline"
+  if [[ "$cache_dir" != /* ]] ||
+     ! (umask 077; mkdir -p -- "$cache_dir") ||
+     [[ -L "$cache_dir" ]] ||
+     ! cd -P -- "$cache_dir"; then
+    sum_monthly_spend
+    return
+  fi
+
+  # Check the directory after cd and keep cache operations relative to it.
+  mode=$(stat -c '%a:%u' . 2>/dev/null || stat -f '%Lp:%u' .)
+  if [[ "$mode" != "700:$EUID" ]]; then
+    sum_monthly_spend
+    return
+  fi
+
+  if [[ -f monthly-spend && ! -L monthly-spend ]] &&
+     IFS='|' read -r version stamp month cost < monthly-spend &&
+     [[ "$version" = 2 && "$month" = "$THIS_MONTH" &&
+        "$stamp" =~ ^(0|[1-9][0-9]{0,14})$ && "$cost" =~ ^[0-9]+[.][0-9]{3}$ ]] &&
+     (( stamp <= NOW_EPOCH && NOW_EPOCH - stamp < 60 )); then
+    printf '%s' "$cost"
+    return
+  fi
+
+  total=$(sum_monthly_spend) || return 1
+  if [[ ! -e monthly-spend || -f monthly-spend ]] && [[ ! -L monthly-spend ]] &&
+     temp=$(mktemp ./monthly-spend.XXXXXXXX); then
+    if ! printf '2|%s|%s|%s\n' "$NOW_EPOCH" "$THIS_MONTH" "$total" > "$temp" ||
+       ! mv -f -- "$temp" monthly-spend; then
+      rm -f -- "$temp"
+    fi
+  fi
+  printf '%s' "$total"
+)
+
 USAGE_FILE="$HOME/.claude/usage.jsonl"
 if [ -f "$USAGE_FILE" ]; then
   THIS_MONTH=$(date +%Y-%m)
-  CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/agent-statusline"
-  MONTHLY_CACHE="$CACHE_DIR/monthly-spend"
-  CACHE_TS=0
-  CACHE_MONTH=""
-  CACHE_COST=""
-  mkdir -p "$CACHE_DIR" 2>/dev/null
-  [ -r "$MONTHLY_CACHE" ] && IFS='|' read -r CACHE_TS CACHE_MONTH CACHE_COST < "$MONTHLY_CACHE"
-  if [[ "$CACHE_TS" =~ ^(0|[1-9][0-9]{0,14})$ ]] && [ "$CACHE_TS" -le "$NOW_EPOCH" ] && [ "$CACHE_MONTH" = "$THIS_MONTH" ] && [ $(( NOW_EPOCH - CACHE_TS )) -lt 60 ]; then
-    MONTHLY_COST="$CACHE_COST"
-  else
-    MONTHLY_COST=$(grep -h "." "$USAGE_FILE" 2>/dev/null \
-      | jq -r --arg m "$THIS_MONTH" \
-        'select((.timestamp? // "") | startswith($m)) | .costUSD // .cost_usd // 0' \
-      | awk '{s+=$1} END {printf "%.3f", s+0}' 2>/dev/null || echo "")
-    [ -n "$MONTHLY_COST" ] && printf "%s|%s|%s\n" "$NOW_EPOCH" "$THIS_MONTH" "$MONTHLY_COST" > "$MONTHLY_CACHE.tmp" 2>/dev/null && mv "$MONTHLY_CACHE.tmp" "$MONTHLY_CACHE" 2>/dev/null
-  fi
+  MONTHLY_COST=$(monthly_spend 2>/dev/null)
   if [[ "$MONTHLY_COST" =~ ^[0-9]+[.][0-9]{3}$ ]] && [ "$MONTHLY_COST" != "0.000" ]; then
-    MONTHLY_INT=$(echo "$MONTHLY_COST" | cut -d. -f1)
-    if   [ "$MONTHLY_INT" -ge 50 ]; then MONTHLY_COLOR="$RED"
-    elif [ "$MONTHLY_INT" -ge 20 ]; then MONTHLY_COLOR="$YELLOW"
+    MONTHLY_INT="${MONTHLY_COST%%.*}"
+    if   [[ ${#MONTHLY_INT} -gt 2 || "$MONTHLY_INT" -ge 50 ]]; then MONTHLY_COLOR="$RED"
+    elif [[ "$MONTHLY_INT" -ge 20 ]]; then MONTHLY_COLOR="$YELLOW"
     else MONTHLY_COLOR="$GREEN"; fi
     [ -n "$LINE3" ] && LINE3+="$SEP"
     LINE3+="${GRAY}$(date +%b) ${RESET}${MONTHLY_COLOR}💳 \$${MONTHLY_COST}${RESET}"

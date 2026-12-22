@@ -18,6 +18,9 @@ jobs:
           command -v jq >/dev/null || brew install jq
           command -v shellcheck >/dev/null || brew install shellcheck
           command -v timeout >/dev/null || command -v gtimeout >/dev/null || brew install coreutils
+      - name: Generate German UTF-8 locale
+        if: runner.os == 'Linux'
+        run: sudo locale-gen de_DE.UTF-8
       - name: shellcheck (errors only)
         run: shellcheck -S error statusline.*.sh tests/test.sh
       - name: python syntax
@@ -28,3 +31,5 @@ jobs:
         run: bash tests/test.sh
       - name: Large worktree benchmark
         run: python3 tests/test_renderers.py --benchmark --large-worktree --max-ms 1000
+      - name: Large usage log benchmark
+        run: python3 tests/test_renderers.py --benchmark --large-usage-log --max-ms 1000

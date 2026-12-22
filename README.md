@@ -100,7 +100,10 @@ Run `python3 tests/test_renderers.py --benchmark` to measure median and maximum
 latency over 20 empty-input renders per variant. Add `--max-ms 500` to fail if
 any render exceeds 500 ms. Use `--large-worktree` to include Git status in a
 temporary repository with 50,000 untracked files in one directory. CI allows
-1,000 ms per render for this scenario. Both benchmarks run offline.
+1,000 ms per render for this scenario. Use `--large-usage-log` to time a cold
+render and 20 cached renders per variant against 100,000 usage records.
+For this scenario, `--max-ms` applies to cached renders, with a 1,000 ms
+budget in CI. All benchmarks run offline.
 
 ## Git status
 
@@ -173,8 +176,15 @@ Recommended values:
 - `60` - good default for quota, cost, and git state
 - `120` - quieter if you only need occasional updates
 
-The Unicode variant caches monthly spend for up to 60 seconds. The ASCII
-variant reads the usage log on each render when the log is present.
+Both variants read monthly spend from `~/.claude/usage.jsonl`. They sum
+finite, nonnegative numeric costs for the current month and hide monthly spend
+when a scan encounters malformed JSON. Dollar amounts use a decimal point
+regardless of locale.
+
+Both variants share a monthly spend cache for up to 60 seconds. An absolute
+`XDG_CACHE_HOME` sets its base directory, with `~/.cache` as the fallback.
+The renderers compute spend directly if the `agent-statusline` cache
+directory is unavailable, is a symlink, or lacks owner-only permissions.
 
 The ASCII statusline renders placeholder quota rows when Claude has not provided
 rate-limit data yet. After the next refresh, those placeholders are replaced

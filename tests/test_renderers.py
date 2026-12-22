@@ -1,5 +1,6 @@
 """Offline terminal regression harness for the statusline scripts."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ RENDERERS = sorted(ROOT.glob("statusline.*.sh"))
 FIXTURES = Path(__file__).resolve().with_name("fixtures")
 SGR = re.compile(r"\x1b\[[0-9;]*m")
 NOW = 2_000_000_000
+MONTH = "2033-05"
 GIT_ENV = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
 
 
@@ -40,8 +42,15 @@ class TerminalFixture:
         self.set_time(NOW)
 
     def set_time(self, timestamp):
-        self.clock.write_text(f'#!/bin/sh\nprintf "%s\\n" {timestamp}\n')
+        self.clock.write_text(
+            '#!/bin/sh\ncase "$1" in\n'
+            f'+%s) echo {timestamp} ;;\n+%Y-%m) echo {MONTH} ;;\n+%b) echo May ;;\n'
+            '*) exit 1 ;;\nesac\n'
+        )
         self.clock.chmod(0o755)
+
+    def write_usage(self, records):
+        (self.claude / "usage.jsonl").write_text(records, encoding="utf-8")
 
     def install_quota(self, quota):
         payload = quota if isinstance(quota, str) else json.dumps(quota)
@@ -49,11 +58,12 @@ class TerminalFixture:
             f"def render_cached():\n    print({payload!r})\n"
         )
 
-    def render(self, renderer, payload, columns=80, trusted=None):
+    def render(self, renderer, payload, columns=80, trusted=None, **env_overrides):
         env = dict(GIT_ENV, HOME=str(self.home), COLUMNS=str(columns),
                    PATH=f'{self.home}{os.pathsep}{os.environ["PATH"]}',
                    LC_ALL="C", XDG_CACHE_HOME=str(self.home / ".cache"),
                    STATUSLINE_TRUSTED_WORKSPACE=str(trusted or ""))
+        env.update(env_overrides)
         result = subprocess.run(
             ["bash", str(renderer)],
             input=payload if isinstance(payload, str) else json.dumps(payload), encoding="utf-8",
@@ -102,6 +112,104 @@ class RendererTests(unittest.TestCase):
                 lines = self.terminal.render(renderer, payload)
                 self.assertEqual(lines, snapshot.read_text(encoding="utf-8").splitlines())
                 self.assertLessEqual(max(map(cells, lines)), 80)
+
+    def test_decimal_comma_locale(self):
+        locales = subprocess.check_output(["locale", "-a"], text=True).splitlines()
+        german = next((name for name in locales if name.lower().replace("-", "") == "de_de.utf8"), None)
+        if german is None:
+            self.skipTest("German UTF-8 locale is unavailable")
+        self.terminal.write_usage(f'{{"timestamp":"{MONTH}-01","cost_usd":2.5e0}}\n')
+        for renderer in RENDERERS:
+            with self.subTest(renderer=renderer.name):
+                lines = self.terminal.render(
+                    renderer, '{"cost":{"total_cost_usd":1.23e-1}}', LC_ALL=german,
+                )
+                self.assertIn("$0.123", lines[0])
+                self.assertIn("$2.500", lines[2])
+
+    def test_monthly_spend_accepts_only_finite_numeric_costs(self):
+        self.terminal.write_usage(
+            f'{{"timestamp":"{MONTH}-01","costUSD":2e0}}\n'
+            f'{{"timestamp":"{MONTH}-02","cost_usd":3}}\n'
+            f'{{"timestamp":"{MONTH}-03","costUSD":"1\\n1000"}}\n'
+            f'{{"timestamp":"{MONTH}-04","costUSD":1e999}}\n'
+            f'{{"timestamp":"{MONTH}-05","costUSD":-1}}\n'
+            f'{{"timestamp":"{MONTH}-06","cost_usd":true}}\n'
+            '{"timestamp":"2033-04-01","costUSD":100}\n\n'
+        )
+        for renderer in RENDERERS:
+            with self.subTest(renderer=renderer.name):
+                lines = self.terminal.render(renderer, {}, XDG_CACHE_HOME=str(self.terminal.home / renderer.stem))
+                self.assertIn("$5.000", lines[2])
+
+    def test_malformed_usage_suppresses_partial_total(self):
+        record = f'{{"timestamp":"{MONTH}-01","costUSD":2}}'
+        self.terminal.write_usage(f'{record}\n{{broken\n{record}\n')
+        for renderer in RENDERERS:
+            with self.subTest(renderer=renderer.name):
+                lines = self.terminal.render(renderer, {})
+                self.assertNotIn("May", "\n".join(lines))
+                self.assertFalse((self.terminal.home / ".cache/agent-statusline/monthly-spend").exists())
+
+    def test_relative_cache_root_and_concurrent_writers(self):
+        home = self.terminal.home
+        cache_dir = home / ".cache/agent-statusline"
+        cache_dir.mkdir(parents=True, mode=0o700)
+        target = home / "untouched"
+        target.write_text("sentinel")
+        (cache_dir / "monthly-spend.tmp").symlink_to(target)
+        self.terminal.write_usage(f'{{"timestamp":"{MONTH}-01","costUSD":5}}\n')
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for lines in pool.map(
+                lambda renderer: self.terminal.render(renderer, {}, XDG_CACHE_HOME="relative"),
+                RENDERERS * 2,
+            ):
+                self.assertIn("$5.000", lines[2])
+        self.assertFalse((home / "relative").exists())
+        self.assertEqual(target.read_text(), "sentinel")
+        self.assertEqual(
+            (cache_dir / "monthly-spend").read_text(), f"2|{NOW}|{MONTH}|5.000\n",
+        )
+        self.assertEqual((cache_dir / "monthly-spend").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(sorted(path.name for path in cache_dir.iterdir()), ["monthly-spend", "monthly-spend.tmp"])
+
+    def test_unsafe_cache_locations_are_bypassed(self):
+        home = self.terminal.home
+        cache_dir = home / ".cache/agent-statusline"
+        real_dir = home / "real-cache"
+        cache_dir.parent.mkdir()
+        real_dir.mkdir(mode=0o700)
+        cache = real_dir / "monthly-spend"
+        cached = f"2|{NOW}|{MONTH}|999.000\n"
+        cache.write_text(cached)
+        self.terminal.write_usage(f'{{"timestamp":"{MONTH}-01","costUSD":5}}\n')
+        for kind in ("symlink directory", "public directory", "symlink file"):
+            if kind == "symlink directory":
+                cache_dir.symlink_to(real_dir, target_is_directory=True)
+            elif kind == "public directory":
+                cache_dir.unlink()
+                cache_dir.mkdir()
+                cache_dir.chmod(0o755)
+                (cache_dir / cache.name).write_text(cached)
+            else:
+                cache_dir.chmod(0o700)
+                (cache_dir / cache.name).unlink()
+                (cache_dir / cache.name).symlink_to(cache)
+            for renderer in RENDERERS:
+                with self.subTest(renderer=renderer.name, kind=kind):
+                    self.assertIn("$5.000", self.terminal.render(renderer, {})[2])
+                    self.assertEqual((cache_dir / cache.name).read_text(), cached)
+                    self.assertEqual(cache.read_text(), cached)
+
+    def test_cache_expiry_discards_stale_total_on_parse_failure(self):
+        self.terminal.write_usage(f'{{"timestamp":"{MONTH}-01","costUSD":5}}\n')
+        self.assertIn("$5.000", self.terminal.render(RENDERERS[0], {})[2])
+        self.terminal.write_usage('{"truncated"\n')
+        self.terminal.set_time(NOW + 59)
+        self.assertIn("$5.000", self.terminal.render(RENDERERS[1], {})[2])
+        self.terminal.set_time(NOW + 60)
+        for renderer in RENDERERS:
+            self.assertNotIn("May", "\n".join(self.terminal.render(renderer, {})))
 
     def test_fractional_first_reset_keeps_later_fields(self):
         payload = {
@@ -296,12 +404,14 @@ class RendererTests(unittest.TestCase):
                     self.assertEqual(cells(lines[1]), 15 if renderer.name.startswith("statusline.ascii") else 14)
 
 
-def benchmark(samples, max_ms, large_worktree=False):
+def benchmark(samples, max_ms, large_worktree=False, large_usage_log=False):
     exceeded = False
     with tempfile.TemporaryDirectory() as directory:
         fixture = TerminalFixture(directory)
         payload = {}
         trusted = None
+        if large_usage_log:
+            fixture.write_usage(f'{{"timestamp":"{MONTH}-01","costUSD":0.125}}\n' * 100_000)
         if large_worktree:
             trusted = fixture.home / "worktree"
             subprocess.run(["git", "init", "-q", str(trusted)], env=GIT_ENV, check=True)
@@ -311,15 +421,25 @@ def benchmark(samples, max_ms, large_worktree=False):
                 (untracked / str(index)).touch()
             payload = {"workspace": {"current_dir": str(trusted)}}
         for renderer in RENDERERS:
+            cache_root = fixture.home / renderer.stem
             durations = []
-            for _ in range(samples):
+            for _ in range(samples + int(large_usage_log)):
                 started = time.perf_counter()
-                lines = fixture.render(renderer, payload, trusted=trusted)
+                lines = fixture.render(renderer, payload, trusted=trusted, XDG_CACHE_HOME=str(cache_root))
                 durations.append((time.perf_counter() - started) * 1000)
+                if large_usage_log and "$12500.000" not in lines[2]:
+                    raise AssertionError(f"Expected the full spend total, got {lines[2]!r}")
                 if large_worktree and not re.search(r"\?1(?:new)?$", lines[1].rstrip()):
                     raise AssertionError(f"Expected one untracked directory, got {lines[1]!r}")
+            if large_usage_log:
+                cache = cache_root / "agent-statusline/monthly-spend"
+                if not cache.is_file():
+                    raise AssertionError("Expected the cold render to populate the spend cache")
+                print(f"{renderer.name} (100,000 usage records): cold {durations[0]:.1f} ms")
+                durations = durations[1:]
             slowest = max(durations)
-            scenario = "50,000 untracked files" if large_worktree else "empty input"
+            scenario = ("50,000 untracked files" if large_worktree
+                        else "cached spend" if large_usage_log else "empty input")
             print(f"{renderer.name} ({samples} runs, {scenario}): median {statistics.median(durations):.1f} ms, "
                   f"max {slowest:.1f} ms")
             if max_ms is not None and slowest > max_ms:
@@ -332,11 +452,13 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--benchmark"]:
         parser = argparse.ArgumentParser()
         parser.add_argument("--benchmark", action="store_true")
-        parser.add_argument("--large-worktree", action="store_true")
+        scenario = parser.add_mutually_exclusive_group()
+        scenario.add_argument("--large-worktree", action="store_true")
+        scenario.add_argument("--large-usage-log", action="store_true")
         parser.add_argument("--max-ms", type=float, help="maximum latency per render in milliseconds")
         args = parser.parse_args()
         if args.max_ms is not None and not 0 < args.max_ms < float("inf"):
             parser.error("--max-ms must be positive and finite")
-        sys.exit(benchmark(20, args.max_ms, args.large_worktree))
+        sys.exit(benchmark(20, args.max_ms, args.large_worktree, args.large_usage_log))
     else:
         unittest.main()
