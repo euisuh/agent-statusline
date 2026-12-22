@@ -388,7 +388,7 @@ sum_monthly_spend() {
     def valid_cost: type == "number" and isfinite and (isnan | not) and . >= 0;
     reduce inputs as $line (0;
       (try ($line | fromjson) catch
-        . as $error | if ($line | test("^\\s*$")) then {} else error($error) end) as $record
+        (if ($line | test("^\\s*$")) then {} else error(.) end)) as $record
       | if ($record | type) != "object" then error("Expected a usage record")
         elif ($record.timestamp | type == "string" and startswith($month)) then
           . + ($record | if .costUSD | valid_cost then .costUSD
