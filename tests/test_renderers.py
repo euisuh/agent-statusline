@@ -1,4 +1,5 @@
 """Offline terminal regression harness for the statusline scripts."""
+import argparse
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 RENDERERS = sorted(ROOT.glob("statusline.*.sh"))
+FIXTURES = Path(__file__).resolve().with_name("fixtures")
 SGR = re.compile(r"\x1b\[[0-9;]*m")
 NOW = 2_000_000_000
 
@@ -41,16 +43,18 @@ class TerminalFixture:
         self.clock.chmod(0o755)
 
     def install_quota(self, quota):
-        payload = json.dumps(quota)
+        payload = quota if isinstance(quota, str) else json.dumps(quota)
         (self.claude / "codex_quota.py").write_text(
             f"def render_cached():\n    print({payload!r})\n"
         )
 
     def render(self, renderer, payload, columns=80):
         env = dict(os.environ, HOME=str(self.home), COLUMNS=str(columns),
-                   PATH=f'{self.home}{os.pathsep}{os.environ["PATH"]}')
+                   PATH=f'{self.home}{os.pathsep}{os.environ["PATH"]}',
+                   LC_ALL="C", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
         result = subprocess.run(
-            ["bash", str(renderer)], input=json.dumps(payload), encoding="utf-8",
+            ["bash", str(renderer)],
+            input=payload if isinstance(payload, str) else json.dumps(payload), encoding="utf-8",
             cwd=self.home, env=env, check=True, capture_output=True, timeout=5,
         )
         if result.stderr:
@@ -87,6 +91,73 @@ class RendererTests(unittest.TestCase):
                 self.assertIn("fixture", lines[1])
                 self.assertIn("37%", lines[2])
                 self.assertIn("2m", lines[2])
+
+    def test_numeric_render_snapshots(self):
+        payload = (FIXTURES / "numeric-render.json").read_text(encoding="utf-8")
+        self.terminal.install_quota((FIXTURES / "numeric-quota.json").read_text(encoding="utf-8"))
+        for renderer in RENDERERS:
+            with self.subTest(renderer=renderer.name):
+                snapshot = FIXTURES / f"{renderer.stem}.txt"
+                lines = self.terminal.render(renderer, payload)
+                self.assertEqual(lines, snapshot.read_text(encoding="utf-8").splitlines())
+                self.assertLessEqual(max(map(cells, lines)), 80)
+
+    def test_fractional_first_reset_keeps_later_fields(self):
+        payload = {
+            "context_window": {"context_window_size": 12.5},
+            "cost": {"total_duration_ms": 12.5, "total_lines_removed": 3},
+            "rate_limits": {
+                "five_hour": {"used_percentage": 37, "resets_at": NOW + 0.5},
+                "seven_day": {"used_percentage": 14, "resets_at": NOW + 120},
+            },
+            "session_name": "keep-me",
+        }
+        for renderer in RENDERERS:
+            with self.subTest(renderer=renderer.name):
+                header, workspace, limits = self.terminal.render(renderer, payload)
+                self.assertIn("0%/0", header)
+                self.assertIn("0s", header)
+                self.assertIn("+0/-3", header)
+                first, second = re.split(r" [|│] ", limits)
+                self.assertRegex(first, r"5h .*37%$")
+                self.assertRegex(second, r"7d .*14%.*2m$")
+                if renderer.name.startswith("statusline.ascii"):
+                    self.assertIn("#keep-me", workspace)
+
+    def test_git_status_failure_is_unknown(self):
+        git = self.terminal.home / "git"
+        git.write_text(
+            '#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/git-calls"\n'
+            'printf "# branch.head partial\\n"\n'
+            'printf "fatal: unable to read index\\n" >&2\nexit 128\n'
+        )
+        git.chmod(0o755)
+        payload = {"workspace": {"current_dir": str(self.terminal.home)}}
+        for renderer in RENDERERS:
+            with self.subTest(renderer=renderer.name):
+                calls = self.terminal.home / "git-calls"
+                calls.write_text("")
+                workspace = self.terminal.render(renderer, payload)[1]
+                self.assertTrue(workspace.endswith("(git unknown)"), workspace)
+                self.assertNotIn("partial", workspace)
+                self.assertRegex(calls.read_text(), r"\A[^\n]+ status --porcelain=v2 [^\n]+\n\Z")
+
+    def test_git_porcelain_records(self):
+        git = self.terminal.home / "git"
+        git.write_text(
+            "#!/bin/sh\ncat <<'EOF'\n"
+            "# branch.oid 123456789abcdef\n# branch.head (detached)\n# branch.ab +2 -3\n"
+            "1 MM discarded fields\n2 R. renamed file\told file\n"
+            "u UU unmerged file\n? new file\nEOF\n"
+        )
+        git.chmod(0o755)
+        payload = {"workspace": {"current_dir": str(self.terminal.home)}}
+        for renderer in RENDERERS:
+            with self.subTest(renderer=renderer.name):
+                line = self.terminal.render(renderer, payload)[1]
+                self.assertIn("1234567", line)
+                self.assertRegex(line, r"[\^↑]2[v↓]3")
+                self.assertRegex(line, r"(\+3 ~2 \?1|●3staged ✎2changed \?1new)")
 
     def test_numeric_type_and_range_validation(self):
         payload = {
@@ -188,7 +259,8 @@ class RendererTests(unittest.TestCase):
                     self.assertEqual(cells(lines[1]), 15 if renderer.name.startswith("statusline.ascii") else 14)
 
 
-def benchmark(samples):
+def benchmark(samples, max_ms):
+    exceeded = False
     with tempfile.TemporaryDirectory() as directory:
         fixture = TerminalFixture(directory)
         for renderer in RENDERERS:
@@ -197,12 +269,23 @@ def benchmark(samples):
                 started = time.perf_counter()
                 fixture.render(renderer, {})
                 durations.append((time.perf_counter() - started) * 1000)
+            slowest = max(durations)
             print(f"{renderer.name} ({samples} runs): median {statistics.median(durations):.1f} ms, "
-                  f"max {max(durations):.1f} ms")
+                  f"max {slowest:.1f} ms")
+            if max_ms is not None and slowest > max_ms:
+                print(f"{renderer.name} exceeded the {max_ms:g} ms budget", file=sys.stderr)
+                exceeded = True
+    return int(exceeded)
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--benchmark"]:
-        benchmark(20)
+    if sys.argv[1:2] == ["--benchmark"]:
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--benchmark", action="store_true")
+        parser.add_argument("--max-ms", type=float, help="maximum latency per render in milliseconds")
+        args = parser.parse_args()
+        if args.max_ms is not None and not 0 < args.max_ms < float("inf"):
+            parser.error("--max-ms must be positive and finite")
+        sys.exit(benchmark(20, args.max_ms))
     else:
         unittest.main()

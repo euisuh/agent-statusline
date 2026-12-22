@@ -88,14 +88,18 @@ python3 -m py_compile codex_quota.py
 
 The terminal regression harness in `tests/test_renderers.py` runs both variants
 with an isolated home, a fixed clock, and offline quota fixtures. It checks
-terminal controls, workspace paths, countdowns, and display-cell budgets at
-60, 80, and 120 columns for the sample fixture. Its width estimator covers the
-characters used in the fixtures. Widths can vary by terminal for other emoji
-sequences and ambiguous-width characters.
+terminal controls, workspace paths, countdowns, Git status failures, and
+display-cell budgets at 60, 80, and 120 columns for the sample fixture.
+`tests/fixtures/` contains raw JSON inputs and ANSI-stripped snapshots for both
+layouts. Keep decimal and exponent spellings in the JSON fixtures to exercise
+jq's number handling. The width estimator covers the fixture characters. Widths
+can vary by terminal for other emoji sequences and ambiguous-width characters.
+When Git status fails for a workspace, the renderer displays `git unknown`.
 
 Run `python3 tests/test_renderers.py --benchmark` to measure median and maximum
-latency over 20 empty-input renders per variant. The benchmark is informational
-and makes no network requests.
+latency over 20 empty-input renders per variant. Add `--max-ms 500` to fail if
+any render exceeds 500 ms. Choose a budget for the machine running the check.
+The benchmark makes no network requests.
 
 ## Install
 

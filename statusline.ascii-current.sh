@@ -5,6 +5,7 @@
 
 input=$(cat)
 NOW_EPOCH=$(date +%s)
+[[ "$NOW_EPOCH" =~ ^(0|[1-9][0-9]{0,14})$ ]] || NOW_EPOCH=0
 
 display_text() {
   printf '%s' "$1" | jq -Rsj 'gsub("[\\p{Cc}\u2028-\u202e\u2066-\u2069]"; "?")'
@@ -51,7 +52,7 @@ FIELDS=()
 while IFS= read -r -d '' field; do FIELDS+=("$field"); done < <(
   jq -sj '
     def number(max): if type == "number" and . >= 0 and . <= max then . else null end;
-    def uint: number(999999999999999) | select(. == null or . == floor);
+    def uint: number(999999999999999) | if . != null and . == floor then floor else null end;
     def positive: uint | if . != null and . > 0 then . else "" end;
     def pct: if type == "number" then floor else . end;
     def text(default):
@@ -154,21 +155,37 @@ GIT_UNSTAGED=0
 GIT_UNTRACKED=0
 GIT_AHEAD=0
 GIT_BEHIND=0
-IS_GIT=false
+GIT_STATE=none
 
-if [ -n "$GIT_DIR" ] && git -C "$GIT_DIR" rev-parse --git-dir &>/dev/null 2>&1; then
-  IS_GIT=true
-  GIT_BRANCH=$(git -C "$GIT_DIR" --no-optional-locks symbolic-ref --short HEAD 2>/dev/null || git -C "$GIT_DIR" rev-parse --short HEAD 2>/dev/null)
-  GIT_STAGED=$(git -C "$GIT_DIR" --no-optional-locks diff --cached --numstat 2>/dev/null | wc -l)
-  GIT_STAGED="${GIT_STAGED// /}"
-  GIT_UNSTAGED=$(git -C "$GIT_DIR" --no-optional-locks diff --numstat 2>/dev/null | wc -l)
-  GIT_UNSTAGED="${GIT_UNSTAGED// /}"
-  GIT_UNTRACKED=$(git -C "$GIT_DIR" --no-optional-locks ls-files --others --exclude-standard 2>/dev/null | wc -l)
-  GIT_UNTRACKED="${GIT_UNTRACKED// /}"
-  UPSTREAM=$(git -C "$GIT_DIR" --no-optional-locks rev-parse --abbrev-ref '@{upstream}' 2>/dev/null)
-  if [ -n "$UPSTREAM" ]; then
-    GIT_AHEAD=$(git -C "$GIT_DIR" --no-optional-locks rev-list "@{upstream}..HEAD" --count 2>/dev/null || echo 0)
-    GIT_BEHIND=$(git -C "$GIT_DIR" --no-optional-locks rev-list "HEAD..@{upstream}" --count 2>/dev/null || echo 0)
+if [ -d "$GIT_DIR" ]; then
+  if GIT_STATUS=$(LC_ALL=C git -C "$GIT_DIR" --no-optional-locks status \
+    --porcelain=v2 --branch --ahead-behind --untracked-files=all 2>&1); then
+    GIT_STATE=ok
+    GIT_OID=""
+    while IFS= read -r line; do
+      case "$line" in
+        "# branch.oid "*) GIT_OID="${line#'# branch.oid '}" ;;
+        "# branch.head "*) GIT_BRANCH="${line#'# branch.head '}" ;;
+        "# branch.ab "*)
+          if [[ "${line#'# branch.ab '}" =~ ^\+([0-9]+)[[:space:]]-([0-9]+)$ ]]; then
+            GIT_AHEAD="${BASH_REMATCH[1]}"
+            GIT_BEHIND="${BASH_REMATCH[2]}"
+          fi
+          ;;
+        "1 "*|"2 "*|"u "*)
+          [ "${line:2:1}" != "." ] && GIT_STAGED=$(( GIT_STAGED + 1 ))
+          [ "${line:3:1}" != "." ] && GIT_UNSTAGED=$(( GIT_UNSTAGED + 1 ))
+          ;;
+        "? "*) GIT_UNTRACKED=$(( GIT_UNTRACKED + 1 )) ;;
+      esac
+    done <<< "$GIT_STATUS"
+    [ "$GIT_BRANCH" = "(detached)" ] && GIT_BRANCH="${GIT_OID:0:7}"
+  else
+    case "$GIT_STATUS" in
+      "fatal: not a git repository (or any of the parent directories): .git" | \
+      "fatal: not a git repository (or any parent up to mount point "*) ;;
+      *) GIT_STATE=unknown ;;
+    esac
   fi
 fi
 
@@ -218,7 +235,7 @@ fi
 
 # ── Line 2: Git ───────────────────────────────────────────
 LINE2=""
-if $IS_GIT; then
+if [ "$GIT_STATE" = ok ]; then
   LINE2+="${BOLD}${BLUE}[/] ${FOLDER}${RESET}"
   LINE2+=" ${GRAY}@${RESET} "
 
@@ -249,7 +266,9 @@ if $IS_GIT; then
     LINE2+="${GREEN}.${RESET}"
   fi
 else
-  LINE2+="${BOLD}${BLUE}[/] ${FOLDER}${RESET}${GRAY} (no git)${RESET}"
+  GIT_LABEL="no git"
+  [ "$GIT_STATE" = unknown ] && GIT_LABEL="git unknown"
+  LINE2+="${BOLD}${BLUE}[/] ${FOLDER}${RESET}${GRAY} (${GIT_LABEL})${RESET}"
 fi
 
 [ -n "$SESSION_NAME" ] && LINE2+="${SEP}${GRAY}#${SESSION_NAME}${RESET}"
@@ -258,7 +277,9 @@ fi
 LINE3=""
 
 fmt_reset() {
-  local secs=$(( $1 - NOW_EPOCH ))
+  local reset_at="$1"
+  [[ "$reset_at" =~ ^[1-9][0-9]{0,15}$ ]] || return
+  local secs=$(( reset_at - NOW_EPOCH ))
   [ "$secs" -le 0 ] && printf "%6s" "now" && return
   local d=$(( secs / 86400 ))
   local h=$(( (secs % 86400) / 3600 ))
@@ -395,7 +416,7 @@ if render is not None:
     fi
   done < <(jq -r '
     def uint(max):
-      if type == "number" and . >= 0 and . <= max and . == floor then . else 0 end;
+      if type == "number" and . >= 0 and . <= max and . == floor then floor else 0 end;
     . as $quota
     | ("primary", "secondary") as $key
     | select($quota["has_" + $key] == true)

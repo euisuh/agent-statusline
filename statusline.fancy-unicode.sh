@@ -5,6 +5,7 @@
 
 input=$(cat)
 NOW_EPOCH=$(date +%s)
+[[ "$NOW_EPOCH" =~ ^(0|[1-9][0-9]{0,14})$ ]] || NOW_EPOCH=0
 
 display_text() {
   printf '%s' "$1" | jq -Rsj 'gsub("[\\p{Cc}\u2028-\u202e\u2066-\u2069]"; "?")'
@@ -45,7 +46,7 @@ FIELDS=()
 while IFS= read -r -d '' field; do FIELDS+=("$field"); done < <(
   jq -sj '
     def number(max): if type == "number" and . >= 0 and . <= max then . else null end;
-    def uint: number(999999999999999) | select(. == null or . == floor);
+    def uint: number(999999999999999) | if . != null and . == floor then floor else null end;
     def positive: uint | if . != null and . > 0 then . else "" end;
     def pct: if type == "number" then floor else . end;
     def text(default):
@@ -155,32 +156,38 @@ GIT_UNSTAGED=0
 GIT_UNTRACKED=0
 GIT_AHEAD=0
 GIT_BEHIND=0
-IS_GIT=false
+GIT_STATE=none
 
-if [ -n "$GIT_DIR" ] && git -C "$GIT_DIR" rev-parse --git-dir &>/dev/null 2>&1; then
-  IS_GIT=true
-  while IFS= read -r line; do
-    if [[ "$line" == "## "* ]]; then
-      branch_line="${line#'## '}"
-      GIT_BRANCH="${branch_line%%...*}"
-      GIT_BRANCH="${GIT_BRANCH%% \[*}"
-      GIT_BRANCH="${GIT_BRANCH#No commits yet on }"
-      [[ "$GIT_BRANCH" == "HEAD (no branch)" ]] && GIT_BRANCH=$(git -C "$GIT_DIR" --no-optional-locks rev-parse --short HEAD 2>/dev/null)
-      if [[ "$branch_line" =~ ahead[[:space:]]([0-9]+) ]]; then GIT_AHEAD="${BASH_REMATCH[1]}"; fi
-      if [[ "$branch_line" =~ behind[[:space:]]([0-9]+) ]]; then GIT_BEHIND="${BASH_REMATCH[1]}"; fi
-      continue
-    fi
-    status="${line:0:2}"
-    x="${status:0:1}"
-    y="${status:1:1}"
-    if [ "$status" = "??" ]; then
-      GIT_UNTRACKED=$(( GIT_UNTRACKED + 1 ))
-    else
-      [ "$x" != " " ] && GIT_STAGED=$(( GIT_STAGED + 1 ))
-      [ "$y" != " " ] && GIT_UNSTAGED=$(( GIT_UNSTAGED + 1 ))
-    fi
-  done < <(git -C "$GIT_DIR" --no-optional-locks status --porcelain=v1 --branch 2>/dev/null)
-  [ -z "$GIT_BRANCH" ] && GIT_BRANCH=$(git -C "$GIT_DIR" --no-optional-locks symbolic-ref --short HEAD 2>/dev/null || git -C "$GIT_DIR" rev-parse --short HEAD 2>/dev/null)
+if [ -d "$GIT_DIR" ]; then
+  if GIT_STATUS=$(LC_ALL=C git -C "$GIT_DIR" --no-optional-locks status \
+    --porcelain=v2 --branch --ahead-behind --untracked-files=normal 2>&1); then
+    GIT_STATE=ok
+    GIT_OID=""
+    while IFS= read -r line; do
+      case "$line" in
+        "# branch.oid "*) GIT_OID="${line#'# branch.oid '}" ;;
+        "# branch.head "*) GIT_BRANCH="${line#'# branch.head '}" ;;
+        "# branch.ab "*)
+          if [[ "${line#'# branch.ab '}" =~ ^\+([0-9]+)[[:space:]]-([0-9]+)$ ]]; then
+            GIT_AHEAD="${BASH_REMATCH[1]}"
+            GIT_BEHIND="${BASH_REMATCH[2]}"
+          fi
+          ;;
+        "1 "*|"2 "*|"u "*)
+          [ "${line:2:1}" != "." ] && GIT_STAGED=$(( GIT_STAGED + 1 ))
+          [ "${line:3:1}" != "." ] && GIT_UNSTAGED=$(( GIT_UNSTAGED + 1 ))
+          ;;
+        "? "*) GIT_UNTRACKED=$(( GIT_UNTRACKED + 1 )) ;;
+      esac
+    done <<< "$GIT_STATUS"
+    [ "$GIT_BRANCH" = "(detached)" ] && GIT_BRANCH="${GIT_OID:0:7}"
+  else
+    case "$GIT_STATUS" in
+      "fatal: not a git repository (or any of the parent directories): .git" | \
+      "fatal: not a git repository (or any parent up to mount point "*) ;;
+      *) GIT_STATE=unknown ;;
+    esac
+  fi
 fi
 
 # ── Model short name ─────────────────────────────────────
@@ -221,7 +228,7 @@ fi
 
 # ── Line 2: Git ───────────────────────────────────────────
 LINE2=""
-if $IS_GIT; then
+if [ "$GIT_STATE" = ok ]; then
   # Folder + branch
   LINE2+="${BOLD}${BLUE}📁 ${FOLDER}${RESET}"
   LINE2+=" ${GRAY}on${RESET} "
@@ -257,7 +264,9 @@ if $IS_GIT; then
   fi
 else
   # No git — just show folder
-  LINE2+="${BOLD}${BLUE}📁 ${FOLDER}${RESET}${GRAY} (no git)${RESET}"
+  GIT_LABEL="no git"
+  [ "$GIT_STATE" = unknown ] && GIT_LABEL="git unknown"
+  LINE2+="${BOLD}${BLUE}📁 ${FOLDER}${RESET}${GRAY} (${GIT_LABEL})${RESET}"
 fi
 
 # ── Line 3: Usage / Rate Limits ─────────────────────────
@@ -265,7 +274,9 @@ LINE3=""
 
 # Helper: format seconds until reset
 fmt_reset() {
-  local secs=$(( $1 - NOW_EPOCH ))
+  local reset_at="$1"
+  [[ "$reset_at" =~ ^[1-9][0-9]{0,15}$ ]] || return
+  local secs=$(( reset_at - NOW_EPOCH ))
   [ "$secs" -le 0 ] && printf "%6s" "now" && return
   local d=$(( secs / 86400 ))
   local h=$(( (secs % 86400) / 3600 ))
@@ -420,7 +431,7 @@ if render is not None:
     fi
   done < <(jq -r '
     def uint(max):
-      if type == "number" and . >= 0 and . <= max and . == floor then . else 0 end;
+      if type == "number" and . >= 0 and . <= max and . == floor then floor else 0 end;
     . as $quota
     | ("primary", "secondary") as $key
     | select($quota["has_" + $key] == true)

@@ -1,0 +1,11 @@
+{
+  "has_primary": true,
+  "primary_pct": 19.0,
+  "primary_reset_at": 2E+9,
+  "primary_window_secs": 18000.0,
+  "has_secondary": true,
+  "secondary_pct": 21,
+  "secondary_reset_secs": 3E+2,
+  "secondary_window_secs": 604800.0,
+  "_cached_at": 2E+9
+}
