@@ -1,0 +1,208 @@
+"""Offline terminal regression harness for the statusline scripts."""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+RENDERERS = sorted(ROOT.glob("statusline.*.sh"))
+SGR = re.compile(r"\x1b\[[0-9;]*m")
+NOW = 2_000_000_000
+
+
+def cells(text):
+    """Measure ASCII, CJK, combining marks and the statusline's emoji fixtures."""
+    return sum(
+        0 if unicodedata.category(char) in {"Mn", "Me", "Cf"}
+        else 2 if unicodedata.east_asian_width(char) in {"W", "F"}
+        else 1
+        for char in SGR.sub("", text)
+    )
+
+
+class TerminalFixture:
+    def __init__(self, directory):
+        self.home = Path(directory)
+        self.claude = self.home / ".claude"
+        self.claude.mkdir()
+        self.clock = self.home / "date"
+        self.set_time(NOW)
+
+    def set_time(self, timestamp):
+        self.clock.write_text(f'#!/bin/sh\nprintf "%s\\n" {timestamp}\n')
+        self.clock.chmod(0o755)
+
+    def install_quota(self, quota):
+        payload = json.dumps(quota)
+        (self.claude / "codex_quota.py").write_text(
+            f"def render_cached():\n    print({payload!r})\n"
+        )
+
+    def render(self, renderer, payload, columns=80):
+        env = dict(os.environ, HOME=str(self.home), COLUMNS=str(columns),
+                   PATH=f'{self.home}{os.pathsep}{os.environ["PATH"]}')
+        result = subprocess.run(
+            ["bash", str(renderer)], input=json.dumps(payload), encoding="utf-8",
+            cwd=self.home, env=env, check=True, capture_output=True, timeout=5,
+        )
+        if result.stderr:
+            raise AssertionError(result.stderr)
+        output = SGR.sub("", result.stdout)
+        if any(unicodedata.category(char) == "Cc" and char != "\n" for char in output):
+            raise AssertionError(f"Unexpected terminal control in {output!r}")
+        return output.splitlines()
+
+
+class RendererTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.terminal = TerminalFixture(directory.name)
+
+    def test_workspace_framing_and_ansi_safety(self):
+        workspace = self.terminal.home / "proj\\c\n\x1b[31m\x85\n"
+        workspace.mkdir()
+        # The workspace parser must retain the raw path for Git while cleaning its label.
+        env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        subprocess.run(["git", "init", "-q", "-b", "fixture", str(workspace)], env=env, check=True)
+        payload = {
+            "model": {"display_name": "Claude Demo\\033[31m\x07"},
+            "workspace": {"current_dir": str(workspace)},
+            "rate_limits": {"five_hour": {"used_percentage": 37, "resets_at": NOW + 120}},
+        }
+        for renderer in RENDERERS:
+            with self.subTest(renderer=renderer.name):
+                lines = self.terminal.render(renderer, payload)
+                self.assertEqual(len(lines), 3)
+                self.assertIn(r"Demo\033[31m?", lines[0])
+                self.assertIn(r"proj\c??[31m??", lines[1])
+                self.assertIn("fixture", lines[1])
+                self.assertIn("37%", lines[2])
+                self.assertIn("2m", lines[2])
+
+    def test_numeric_type_and_range_validation(self):
+        payload = {
+            "context_window": {"used_percentage": -1, "context_window_size": 1e100},
+            "cost": {"total_duration_ms": "1/0", "total_lines_added": 0.5},
+            "workspace": [],
+            "rate_limits": {
+                "five_hour": {"used_percentage": "08", "resets_at": "1/0"},
+                "seven_day": {"used_percentage": 73.9, "resets_at": 1e100},
+            },
+        }
+        for renderer in RENDERERS:
+            with self.subTest(renderer=renderer.name):
+                header, _, limits = self.terminal.render(renderer, payload)
+                self.assertIn("0%/0", header)
+                self.assertIn("73%", limits)
+                self.assertNotIn("5h", limits)
+                self.assertNotIn("now", limits)
+
+    def test_workspace_python_is_ignored(self):
+        for module in ("codex_quota", "json"):
+            (self.terminal.home / f"{module}.py").write_text(
+                'open("workspace-python-ran", "w").close()\n'
+            )
+        for installed in (False, True):
+            if installed:
+                (self.terminal.claude / "codex_quota.py").write_text(
+                    'import json\ndef render_cached():\n    print(json.dumps({}))\n'
+                )
+            for renderer in RENDERERS:
+                with self.subTest(renderer=renderer.name, installed=installed):
+                    self.terminal.render(renderer, {})
+                    self.assertFalse((self.terminal.home / "workspace-python-ran").exists())
+
+    def test_installed_helper_reads_offline_account_cache(self):
+        shutil.copyfile(ROOT / "codex_quota.py", self.terminal.claude / "codex_quota.py")
+        auth_dir = self.terminal.home / ".codex"
+        auth_dir.mkdir()
+        (auth_dir / "auth.json").write_text(json.dumps({
+            "tokens": {"access_token": "fixture", "account_id": "fixture-account"},
+        }))
+        cache_file = self.terminal.claude / ".codex_quota_cache.json"
+        cache_file.write_text(json.dumps({
+            "_account_id": "fixture-account", "_cached_at": time.time(),
+            "has_primary": True, "primary_pct": 21, "primary_window_secs": 604800,
+            "primary_reset_at": NOW + 300,
+        }))
+        for renderer in RENDERERS:
+            with self.subTest(renderer=renderer.name):
+                quota = self.terminal.render(renderer, {})[-1]
+                self.assertRegex(quota, r"7d .*21%.*5m$")
+        self.assertFalse((self.terminal.claude / ".codex_quota_cache.json.lock").exists())
+
+    def test_codex_windows_and_live_countdown(self):
+        self.terminal.install_quota({
+            "has_primary": True, "primary_pct": 37.9,
+            "primary_reset_at": NOW + 180, "primary_reset_secs": 500,
+            "primary_window_secs": 0,
+            "has_secondary": True, "secondary_pct": 19,
+            "secondary_reset_secs": 240, "secondary_window_secs": 604800,
+            "_cached_at": NOW, "limit_reached": True,
+        })
+        for timestamp, primary, secondary in [(NOW, "3m", "4m"), (NOW + 120, "1m", "2m"),
+                                               (NOW + 240, "now", "now")]:
+            self.terminal.set_time(timestamp)
+            for renderer in RENDERERS:
+                with self.subTest(renderer=renderer.name, timestamp=timestamp):
+                    first, second = re.split(r" [|│] ", self.terminal.render(renderer, {})[-1])
+                    self.assertRegex(first, rf"primary .*37%.*{primary}$")
+                    self.assertRegex(second, rf"7d .*19%.*{secondary}$")
+
+    def test_absent_and_invalid_codex_windows(self):
+        for invalid in ({"has_primary": False, "primary_pct": 0},
+                        {"has_primary": True, "primary_pct": "100"}):
+            self.terminal.install_quota({
+                **invalid, "has_secondary": True, "secondary_pct": 12,
+                "secondary_reset_at": "1/0", "secondary_window_secs": -1,
+            })
+            for renderer in RENDERERS:
+                with self.subTest(renderer=renderer.name, invalid=invalid):
+                    quota = self.terminal.render(renderer, {})[-1]
+                    self.assertRegex(quota, r"secondary .*12%$")
+                    self.assertNotIn("primary", quota)
+
+    def test_cell_width_at_common_terminal_sizes(self):
+        self.assertEqual(cells("A한e\u0301📁"), 6)
+        payload = {
+            "model": {"display_name": "한e\u0301"},
+            "context_window": {"used_percentage": 58, "context_window_size": 200000},
+            "workspace": {"current_dir": "/tmp/한"},
+            "rate_limits": {"five_hour": {"used_percentage": 37}},
+        }
+        for renderer in RENDERERS:
+            for columns in (60, 80, 120):
+                with self.subTest(renderer=renderer.name, columns=columns):
+                    lines = self.terminal.render(renderer, payload, columns)
+                    self.assertEqual(len(lines), 3)
+                    self.assertLessEqual(max(map(cells, lines)), columns)
+                    self.assertEqual(cells(lines[1]), 15 if renderer.name.startswith("statusline.ascii") else 14)
+
+
+def benchmark(samples):
+    with tempfile.TemporaryDirectory() as directory:
+        fixture = TerminalFixture(directory)
+        for renderer in RENDERERS:
+            durations = []
+            for _ in range(samples):
+                started = time.perf_counter()
+                fixture.render(renderer, {})
+                durations.append((time.perf_counter() - started) * 1000)
+            print(f"{renderer.name} ({samples} runs): median {statistics.median(durations):.1f} ms, "
+                  f"max {max(durations):.1f} ms")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--benchmark"]:
+        benchmark(20)
+    else:
+        unittest.main()

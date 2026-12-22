@@ -77,9 +77,25 @@ Sonnet 4.6 | [#######-----]  58%/200k | $0.123 | 12m04s
 
 ## Tests
 
-`bash tests/test.sh` feeds sample and empty JSON to both scripts and checks the
-exit code and key fields. CI also runs `shellcheck -S error` on the scripts.
-Warnings at the default severity are not yet fixed.
+Run the same checks as CI from the repo root.
+
+```sh
+bash tests/test.sh
+python3 -m unittest discover -s tests -p 'test_*.py'
+shellcheck -S error statusline.*.sh tests/test.sh
+python3 -m py_compile codex_quota.py
+```
+
+The terminal regression harness in `tests/test_renderers.py` runs both variants
+with an isolated home, a fixed clock, and offline quota fixtures. It checks
+terminal controls, workspace paths, countdowns, and display-cell budgets at
+60, 80, and 120 columns for the sample fixture. Its width estimator covers the
+characters used in the fixtures. Widths can vary by terminal for other emoji
+sequences and ambiguous-width characters.
+
+Run `python3 tests/test_renderers.py --benchmark` to measure median and maximum
+latency over 20 empty-input renders per variant. The benchmark is informational
+and makes no network requests.
 
 ## Install
 
@@ -136,8 +152,8 @@ Recommended values:
 - `60` - good default for quota, cost, and git state
 - `120` - quieter if you only need occasional updates
 
-Monthly spend is cached for up to 60 seconds so short refresh intervals do not
-rescan the full Claude usage log every render.
+The Unicode variant caches monthly spend for up to 60 seconds. The ASCII
+variant reads the usage log on each render when the log is present.
 
 The ASCII statusline renders placeholder quota rows when Claude has not provided
 rate-limit data yet. After the next refresh, those placeholders are replaced
@@ -154,7 +170,7 @@ if the script is missing or errors, LINE4 is simply not rendered.
 
 ### Setup
 
-Copy the script to `~/.claude/`:
+Copy or update the helper in `~/.claude/` alongside either statusline variant:
 
 ```sh
 cp codex_quota.py ~/.claude/codex_quota.py
@@ -172,12 +188,16 @@ with this shape:
 }
 ```
 
-The access token is a bearer token from the ChatGPT backend. The script hits
-`https://chatgpt.com/backend-api/codex/usage` and caches the result for
-5 minutes to avoid hammering the API on every statusline refresh.
+The helper queries `https://chatgpt.com/backend-api/codex/usage` and rejects
+redirects. The statusline uses a quota sample for up to five minutes and
+calculates countdowns from reset timestamps on each render. On a cache miss,
+one background worker has up to ten seconds to refresh the sample. A failed
+attempt backs off for one minute from the start of the attempt. Cache entries
+are matched to the signed-in account.
 
-If `~/.codex/auth.json` is absent or the token is expired, the script exits
-non-zero and LINE4 is hidden until credentials are restored.
+LINE4 appears on the next render after a successful refresh. It stays hidden
+while quota data is unavailable or the installed helper predates background
+refresh support. Only available quota windows are shown.
 
 ## Restore
 

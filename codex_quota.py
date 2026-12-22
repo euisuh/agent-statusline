@@ -1,33 +1,65 @@
 #!/usr/bin/env python3
-"""Fetch Codex rate limit quota from ChatGPT backend API.
-
-Caches result for 5 minutes to avoid hammering the API on every statusline refresh.
-Outputs JSON with keys: primary_pct, primary_reset_secs, secondary_pct, secondary_reset_secs
-"""
-import json, os, ssl, sys, time, urllib.request
+"""Read Codex quota and refresh the local cache outside the statusline."""
+import fcntl
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
 
 CACHE_FILE = os.path.expanduser("~/.claude/.codex_quota_cache.json")
-CACHE_TTL = 300  # 5 minutes
+CACHE_TTL = 300
+RETRY_DELAY = 60
 AUTH_FILE = os.path.expanduser("~/.codex/auth.json")
 API_URL = "https://chatgpt.com/backend-api/codex/usage"
 
 
-def load_cache():
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def read_credentials():
+    with open(AUTH_FILE) as file:
+        tokens = json.load(file)["tokens"]
+    credentials = tokens["access_token"], tokens["account_id"]
+    if not all(isinstance(value, str) and re.fullmatch(r"[!-~]+", value)
+               for value in credentials):
+        raise ValueError("Invalid Codex credentials")
+    return credentials
+
+
+def load_cache(account_id, path=None, ttl=CACHE_TTL):
     try:
-        with open(CACHE_FILE) as f:
-            data = json.load(f)
-        if time.time() - data.get("_cached_at", 0) < CACHE_TTL:
+        with open(path or CACHE_FILE) as file:
+            data = json.load(file)
+        timestamp = data.get("_cached_at")
+        if (data.get("_account_id") == account_id
+                and type(timestamp) in (int, float)
+                and 0 <= time.time() - timestamp < ttl):
             return data
-    except Exception:
+    except (AttributeError, OSError, ValueError, OverflowError):
         pass
     return None
 
 
-def fetch_quota():
-    with open(AUTH_FILE) as f:
-        auth = json.load(f)
-    token = auth["tokens"]["access_token"]
-    account_id = auth["tokens"]["account_id"]
+def write_cache(path, data):
+    file = tempfile.NamedTemporaryFile(mode="w", dir=os.path.dirname(path), delete=False)
+    try:
+        with file:
+            json.dump(data, file)
+        os.replace(file.name, path)
+    finally:
+        if os.path.exists(file.name):
+            os.unlink(file.name)
+
+
+def fetch_quota(credentials=None):
+    token, account_id = credentials or read_credentials()
 
     headers = {
         "Authorization": f"Bearer {token}",
@@ -37,11 +69,11 @@ def fetch_quota():
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
         "Accept": "application/json",
     }
-    ctx = ssl.create_default_context()
     req = urllib.request.Request(API_URL, headers=headers)
-    with urllib.request.urlopen(req, context=ctx, timeout=8) as r:
-        raw = json.loads(r.read())
+    with urllib.request.build_opener(NoRedirect()).open(req, timeout=8) as response:
+        raw = json.loads(response.read(1024 * 1024))
 
+    sampled_at = time.time()
     rl = raw.get("rate_limit", {})
     # API sends explicit `null` for a window with no data, not a missing key —
     # `.get(key, {})` doesn't catch that, only `or {}` does.
@@ -49,7 +81,8 @@ def fetch_quota():
     sw = rl.get("secondary_window") or {}
 
     result = {
-        "_cached_at": time.time(),
+        "_cached_at": sampled_at,
+        "_account_id": account_id,
         "primary_pct": pw.get("used_percent", 0),
         "primary_reset_secs": pw.get("reset_after_seconds", 0),
         "primary_reset_at": pw.get("reset_at", 0),
@@ -64,21 +97,72 @@ def fetch_quota():
         "plan_type": raw.get("plan_type", "unknown"),
     }
 
-    with open(CACHE_FILE, "w") as f:
-        json.dump(result, f)
+    write_cache(CACHE_FILE, result)
     return result
 
 
-def main():
-    data = load_cache()
-    if data is None:
+def refresh(credentials):
+    write_cache(CACHE_FILE + ".retry", {
+        "_account_id": credentials[1],
+        "_cached_at": time.time(),
+    })
+    return fetch_quota(credentials)
+
+
+def quota(background):
+    credentials = read_credentials()
+    account_id = credentials[1]
+    cached = load_cache(account_id)
+    if cached is not None:
+        return cached
+
+    with open(CACHE_FILE + ".lock", "a") as lock:
         try:
-            data = fetch_quota()
-        except Exception as e:
-            print(json.dumps({"error": str(e)}))
-            sys.exit(1)
-    print(json.dumps(data))
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return None
+        cached = load_cache(account_id)
+        if cached is not None:
+            return cached
+        if load_cache(account_id, CACHE_FILE + ".retry", RETRY_DELAY) is not None:
+            return None
+        if not background:
+            return refresh(credentials)
+        # The worker inherits the lock and releases it on exit.
+        fd = lock.fileno()
+        subprocess.Popen(
+            [sys.executable, "-I", os.path.abspath(__file__), "--refresh-worker"],
+            pass_fds=(fd,), start_new_session=True,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    return None
+
+
+def main(background=False):
+    try:
+        data = quota(background)
+        if data is not None:
+            print(json.dumps({key: value for key, value in data.items()
+                              if key != "_account_id"}))
+            return
+        if background:
+            return
+    except Exception:
+        pass
+    print(json.dumps({"error": "Codex quota unavailable"}))
+    sys.exit(1)
+
+
+def render_cached():
+    main(background=True)
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--refresh-worker"]:
+        signal.alarm(10)
+        try:
+            refresh(read_credentials())
+        except Exception:
+            sys.exit(1)
+    else:
+        main(background=sys.argv[1:] == ["--cached"])

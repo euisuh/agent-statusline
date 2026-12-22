@@ -4,12 +4,18 @@
 # Settings: { "statusLine": { "type": "command", "command": "~/.claude/statusline.sh", "padding": 0, "refreshInterval": 5 } }
 
 input=$(cat)
+NOW_EPOCH=$(date +%s)
+
+display_text() {
+  printf '%s' "$1" | jq -Rsj 'gsub("[\\p{Cc}\u2028-\u202e\u2066-\u2069]"; "?")'
+}
 
 # ── Caveman State ────────────────────────────────────────
 CAVEMAN_FLAG="$HOME/.claude/.caveman-active"
 CAVEMAN_MODE=""
 if [ -f "$CAVEMAN_FLAG" ]; then
   CAVEMAN_MODE=$(tr -d '[:space:]' < "$CAVEMAN_FLAG" 2>/dev/null | tr '[:lower:]' '[:upper:]')
+  CAVEMAN_MODE=$(display_text "$CAVEMAN_MODE")
 fi
 
 # ── Ponytail State ───────────────────────────────────────
@@ -17,61 +23,75 @@ PONYTAIL_FLAG="$HOME/.claude/.ponytail-active"
 PONYTAIL_MODE=""
 if [ -f "$PONYTAIL_FLAG" ]; then
   PONYTAIL_MODE=$(head -n1 "$PONYTAIL_FLAG" 2>/dev/null | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')
+  PONYTAIL_MODE=$(display_text "$PONYTAIL_MODE")
 fi
 
 # ── Colors ──────────────────────────────────────────────
-RESET="\033[0m"
+RESET=$'\033[0m'
 BOLD=""
-DIM="\033[2m"
+DIM=$'\033[2m'
 
-WHITE="\033[97m"
-CYAN="\033[96m"
-GREEN="\033[92m"
-YELLOW="\033[93m"
-RED="\033[91m"
-MAGENTA="\033[95m"
-BLUE="\033[94m"
-GRAY="\033[90m"
-ORANGE="\033[38;5;208m"
-TEAL="\033[38;5;36m"
-LIME="\033[38;5;118m"
-GOLD="\033[38;5;220m"
-PINK="\033[38;5;198m"
+WHITE=$'\033[97m'
+CYAN=$'\033[96m'
+GREEN=$'\033[92m'
+YELLOW=$'\033[93m'
+RED=$'\033[91m'
+MAGENTA=$'\033[95m'
+BLUE=$'\033[94m'
+GRAY=$'\033[90m'
+ORANGE=$'\033[38;5;208m'
+TEAL=$'\033[38;5;36m'
+LIME=$'\033[38;5;118m'
+GOLD=$'\033[38;5;220m'
+PONYTAIL_COLOR=$'\033[38;5;108m'
+PINK=$'\033[38;5;198m'
 
-# ── Single jq parse (was 14 separate calls) ──────────────
-{
-  IFS= read -r MODEL
-  IFS= read -r CTX_PCT
-  IFS= read -r CTX_SIZE
-  IFS= read -r COST
-  IFS= read -r DURATION_MS
-  IFS= read -r LINES_ADD
-  IFS= read -r LINES_DEL
-  IFS= read -r CWD
-  IFS= read -r PROJECT_DIR
-  IFS= read -r WORKTREE
-  IFS= read -r RL5H_PCT
-  IFS= read -r RL5H_RESET
-  IFS= read -r RL7D_PCT
-  IFS= read -r RL7D_RESET
-  IFS= read -r SESSION_NAME
-} < <(jq -r '
-  (.model.display_name // "unknown"),
-  ((.context_window.used_percentage // 0) | floor | tostring),
-  (.context_window.context_window_size // 0 | tostring),
-  (.cost.total_cost_usd // 0 | tostring),
-  (.cost.total_duration_ms // 0 | tostring),
-  (.cost.total_lines_added // 0 | tostring),
-  (.cost.total_lines_removed // 0 | tostring),
-  (.workspace.current_dir // ""),
-  (.workspace.project_dir // ""),
-  (.workspace.git_worktree // ""),
-  (.rate_limits.five_hour.used_percentage // ""),
-  (.rate_limits.five_hour.resets_at // ""),
-  (.rate_limits.seven_day.used_percentage // ""),
-  (.rate_limits.seven_day.resets_at // ""),
-  (.session_name // "")
-' <<< "$input")
+# NUL framing preserves workspace paths, including embedded or trailing newlines.
+FIELDS=()
+while IFS= read -r -d '' field; do FIELDS+=("$field"); done < <(
+  jq -sj '
+    def number(max): if type == "number" and . >= 0 and . <= max then . else null end;
+    def uint: number(999999999999999) | select(. == null or . == floor);
+    def positive: uint | if . != null and . > 0 then . else "" end;
+    def pct: if type == "number" then floor else . end;
+    def text(default):
+      if type == "string" then gsub("[\\p{Cc}\u2028-\u202e\u2066-\u2069]"; "?")
+      else default end;
+    def path: if type == "string" and (index("\u0000") == null) then . else "" end;
+    .[0] | [
+      ((try .model.display_name catch null) | text("unknown")),
+      ((try .context_window.used_percentage catch null) | number(100) // 0 | floor),
+      ((try .context_window.context_window_size catch null) | uint // 0),
+      ((try .cost.total_cost_usd catch null) | number(999999999999999) // 0),
+      ((try .cost.total_duration_ms catch null) | uint // 0),
+      ((try .cost.total_lines_added catch null) | uint // 0),
+      ((try .cost.total_lines_removed catch null) | uint // 0),
+      ((try .workspace.current_dir catch null) | path),
+      ((try .workspace.project_dir catch null) | path),
+      ((try .workspace.git_worktree catch null) | text("")),
+      ((try .rate_limits.five_hour.used_percentage catch null) | number(100) // "" | pct),
+      ((try .rate_limits.five_hour.resets_at catch null) | positive),
+      ((try .rate_limits.seven_day.used_percentage catch null) | number(100) // "" | pct),
+      ((try .rate_limits.seven_day.resets_at catch null) | positive),
+      ((try .session_name catch null) | text(""))
+    ][] | tostring, "\u0000"
+  ' <<< "$input" 2>/dev/null
+)
+MODEL="${FIELDS[0]:-unknown}"
+CTX_PCT="${FIELDS[1]:-0}"
+CTX_SIZE="${FIELDS[2]:-0}"
+COST="${FIELDS[3]:-0}"
+DURATION_MS="${FIELDS[4]:-0}"
+LINES_ADD="${FIELDS[5]:-0}"
+LINES_DEL="${FIELDS[6]:-0}"
+CWD="${FIELDS[7]:-}"
+PROJECT_DIR="${FIELDS[8]:-}"
+WORKTREE="${FIELDS[9]:-}"
+RL5H_PCT="${FIELDS[10]:-}"
+RL5H_RESET="${FIELDS[11]:-}"
+RL7D_PCT="${FIELDS[12]:-}"
+RL7D_RESET="${FIELDS[13]:-}"
+SESSION_NAME="${FIELDS[14]:-}"
 
 # ── Derived Values ───────────────────────────────────────
 COST_FMT=$(printf "%.3f" "$COST" 2>/dev/null || echo "0.000")
@@ -159,6 +179,8 @@ MODEL_SHORT="${MODEL_SHORT#claude-}"
 # ── Folder name ──────────────────────────────────────────
 FOLDER="${CWD##*/}"
 [ -z "$FOLDER" ] && FOLDER="${PROJECT_DIR##*/}"
+FOLDER=$(display_text "$FOLDER")
+GIT_BRANCH=$(display_text "$GIT_BRANCH")
 
 # ── Line 1: Model · Context · Cost · Time ────────────────
 SEP="${GRAY} | ${RESET}"
@@ -175,9 +197,9 @@ if [ -n "$CAVEMAN_MODE" ]; then
 fi
 if [ -n "$PONYTAIL_MODE" ]; then
   if [ "$PONYTAIL_MODE" = "FULL" ]; then
-    LINE1+="${BOLD}\033[38;5;108m[PONYTAIL]${RESET}"
+    LINE1+="${BOLD}${PONYTAIL_COLOR}[PONYTAIL]${RESET}"
   else
-    LINE1+="${BOLD}\033[38;5;108m[PONYTAIL:${PONYTAIL_MODE}]${RESET}"
+    LINE1+="${BOLD}${PONYTAIL_COLOR}[PONYTAIL:${PONYTAIL_MODE}]${RESET}"
   fi
   LINE1+="$SEP"
 fi
@@ -236,7 +258,7 @@ fi
 LINE3=""
 
 fmt_reset() {
-  local secs=$(( $1 - $(date +%s) ))
+  local secs=$(( $1 - NOW_EPOCH ))
   [ "$secs" -le 0 ] && printf "%6s" "now" && return
   local d=$(( secs / 86400 ))
   local h=$(( (secs % 86400) / 3600 ))
@@ -247,8 +269,7 @@ fmt_reset() {
 }
 
 rl_bar() {
-  local pct="${1:-0}"
-  local pct_int=$(pct_int "$pct")
+  local pct_int="$1"
   local filled=$(( (pct_int * 8 + 50) / 100 ))
   [ "$filled" -gt 8 ] && filled=8
   [ "$filled" -lt 0 ] && filled=0
@@ -262,7 +283,7 @@ rl_bar() {
 }
 
 rl_color() {
-  local pct_int=$(pct_int "$1")
+  local pct_int="$1"
   if   [ "$pct_int" -ge 98 ]; then echo "$RED"
   elif [ "$pct_int" -ge 90 ]; then echo "$PINK"
   elif [ "$pct_int" -ge 80 ]; then echo "$MAGENTA"
@@ -277,12 +298,11 @@ rl_color() {
 }
 
 rl_color_timed() {
-  local usage_int=$(pct_int "$1")
+  local usage_int="$1"
   local reset_at="${2:-0}"
-  local window="${3:-18000}"
-  if [ -n "$reset_at" ] && [ "$reset_at" -gt 0 ] 2>/dev/null; then
-    local now=$(date +%s)
-    local elapsed=$(( window - (reset_at - now) ))
+  local window="${3:-0}"
+  if [ "$reset_at" -gt "$NOW_EPOCH" ] && [ "$window" -gt 0 ]; then
+    local elapsed=$(( window - (reset_at - NOW_EPOCH) ))
     [ "$elapsed" -lt 0 ] && elapsed=0
     local time_pct=$(( elapsed * 100 / window ))
     local delta=$(( usage_int - time_pct ))
@@ -302,29 +322,8 @@ rl_color_timed() {
   fi
 }
 
-pct_int() {
-  local v="${1:-0}"
-  v="${v%%.*}"
-  [[ "$v" =~ ^-?[0-9]+$ ]] || v=0
-  echo "$v"
-}
-
 fmt_pct() {
-  local v
-  v=$(pct_int "$1")
-  [ "$v" -gt 999 ] && v=999
-  [ "$v" -lt 0 ] && v=0
-  printf "%3d%%" "$v"
-}
-
-fmt_secs() {
-  local s="$1"
-  local d=$(( s / 86400 ))
-  local h=$(( (s % 86400) / 3600 ))
-  local m=$(( (s % 3600) / 60 ))
-  if   [ "$d" -gt 0 ]; then printf "%-6s" "${d}d${h}h"
-  elif [ "$h" -gt 0 ]; then printf "%-6s" "${h}h${m}m"
-  else printf "%-6s" "${m}m"; fi
+  printf "%3d%%" "$1"
 }
 
 if [ -n "$RL5H_PCT" ]; then
@@ -332,7 +331,7 @@ if [ -n "$RL5H_PCT" ]; then
   RL5H_BAR=$(rl_bar "$RL5H_PCT")
   RL5H_RESET_FMT=""
   [ -n "$RL5H_RESET" ] && RL5H_RESET_FMT=" ${GRAY}->${RESET} ${CYAN}$(fmt_reset "$RL5H_RESET")${RESET}"
-  LINE3+="${GRAY}5h ${RESET}${RL5H_COLOR}[${RL5H_BAR}] $(fmt_pct $RL5H_PCT)${RESET}${RL5H_RESET_FMT}"
+  LINE3+="${GRAY}5h ${RESET}${RL5H_COLOR}[${RL5H_BAR}] $(fmt_pct "$RL5H_PCT")${RESET}${RL5H_RESET_FMT}"
 fi
 
 if [ -n "$RL7D_PCT" ]; then
@@ -341,7 +340,7 @@ if [ -n "$RL7D_PCT" ]; then
   RL7D_RESET_FMT=""
   [ -n "$RL7D_RESET" ] && RL7D_RESET_FMT=" ${GRAY}->${RESET} ${CYAN}$(fmt_reset "$RL7D_RESET")${RESET}"
   [ -n "$LINE3" ] && LINE3+="$SEP"
-  LINE3+="${GRAY}7d ${RESET}${RL7D_COLOR}[${RL7D_BAR}] $(fmt_pct $RL7D_PCT)${RESET}${RL7D_RESET_FMT}"
+  LINE3+="${GRAY}7d ${RESET}${RL7D_COLOR}[${RL7D_BAR}] $(fmt_pct "$RL7D_PCT")${RESET}${RL7D_RESET_FMT}"
 fi
 
 if [ -z "$LINE3" ]; then
@@ -358,7 +357,7 @@ if [ -f "$USAGE_FILE" ]; then
     'try fromjson | select(.timestamp | startswith($m)) | .costUSD // .cost_usd // 0' \
     "$USAGE_FILE" 2>/dev/null \
     | awk '{s+=$1} END {printf "%.3f", s+0}' 2>/dev/null || echo "")
-  if [ -n "$MONTHLY_COST" ] && [ "$MONTHLY_COST" != "0.000" ]; then
+  if [[ "$MONTHLY_COST" =~ ^[0-9]+[.][0-9]{3}$ ]] && [ "$MONTHLY_COST" != "0.000" ]; then
     MONTHLY_INT="${MONTHLY_COST%%.*}"
     if   [ "${MONTHLY_INT:-0}" -ge 50 ] 2>/dev/null; then MONTHLY_COLOR="$RED"
     elif [ "${MONTHLY_INT:-0}" -ge 20 ] 2>/dev/null; then MONTHLY_COLOR="$YELLOW"
@@ -370,94 +369,51 @@ fi
 
 [ -n "$LINE3" ] && LINE3="${ORANGE}(C)${RESET} ${LINE3}"
 
-# ── Line 4: Codex Quota (was 9 python3 calls → 1) ────────
+# ── Line 4: Codex Quota ───────────────────────────────────
 LINE4=""
-CODEX_PARSED=$(python3 - 2>/dev/null << 'PYEOF'
-import sys, os, json
+CODEX_HELPER="$HOME/.claude/codex_quota.py"
+if [ -f "$CODEX_HELPER" ]; then
+  CODEX_QUOTA=$(python3 -I -c '
+import runpy
+import sys
 
-sys.path.insert(0, os.path.expanduser('~/.claude'))
-try:
-    import codex_quota
-    d = codex_quota.load_cache()
-    if d is None:
-        d = codex_quota.fetch_quota()
-except Exception:
-    sys.exit(1)
-
-if 'primary_pct' not in d:
-    sys.exit(1)
-
-def fmt(secs):
-    try: secs = int(secs)
-    except: return '    --'
-    d2, r = divmod(secs, 86400)
-    h, r = divmod(r, 3600)
-    m = r // 60
-    t = f'{d2}d{h}h' if d2 else (f'{h}h{m}m' if h else f'{m}m')
-    return f'{t:>6}'
-
-print(d.get('primary_pct', 0))
-print(d.get('primary_reset_at', 0))
-print(fmt(d.get('primary_reset_secs', 0)))
-print(d.get('primary_window_secs', 0))
-print(d.get('has_primary', False))
-print(d.get('secondary_pct', 0))
-print(d.get('secondary_reset_at', 0))
-print(fmt(d.get('secondary_reset_secs', 0)))
-print(d.get('secondary_window_secs', 0))
-print(d.get('has_secondary', False))
-print(d.get('limit_reached', False))
-PYEOF
-)
-
-if [ -n "$CODEX_PARSED" ]; then
-  {
-    IFS= read -r CX_PRI
-    IFS= read -r CX_PRI_AT
-    IFS= read -r CX_PRI_RST
-    IFS= read -r CX_PRI_WIN
-    IFS= read -r CX_HAS_PRI
-    IFS= read -r CX_SEC
-    IFS= read -r CX_SEC_AT
-    IFS= read -r CX_SEC_RST
-    IFS= read -r CX_SEC_WIN
-    IFS= read -r CX_HAS_SEC
-    IFS= read -r CX_LIM
-  } <<< "$CODEX_PARSED"
-
-  if [ "$CX_LIM" = "True" ]; then
-    CX_PRI_INT="${CX_PRI%%.*}"
-    [[ "$CX_PRI_INT" =~ ^-?[0-9]+$ ]] || CX_PRI_INT=0
-    [ "$CX_PRI_INT" -lt 100 ] && CX_PRI=100
-  fi
-
-  # Label each window by its actual seconds — Codex doesn't always put the
-  # 5h window in "primary" and 7d in "secondary".
-  win_label() { [ "${1:-0}" -gt 0 ] 2>/dev/null && [ "$1" -le 21600 ] && echo "5h" || echo "7d"; }
-
-  if [ "$CX_HAS_PRI" = "True" ]; then
-    CX_PRI_LABEL=$(win_label "$CX_PRI_WIN")
-    CX_PRI_COLOR=$(rl_color_timed "$CX_PRI" "$CX_PRI_AT" "${CX_PRI_WIN:-18000}")
-    CX_PRI_BAR=$(rl_bar "$CX_PRI")
-    LINE4+="${TEAL}</>${RESET} ${GRAY}${CX_PRI_LABEL} ${RESET}${CX_PRI_COLOR}[${CX_PRI_BAR}] $(fmt_pct $CX_PRI)${RESET} ${GRAY}->${RESET} ${CYAN}${CX_PRI_RST}${RESET}"
-  fi
-
-  if [ "$CX_HAS_SEC" = "True" ]; then
-    CX_SEC_LABEL=$(win_label "$CX_SEC_WIN")
-    CX_SEC_COLOR=$(rl_color_timed "$CX_SEC" "$CX_SEC_AT" "${CX_SEC_WIN:-604800}")
-    CX_SEC_BAR=$(rl_bar "$CX_SEC")
-    [ -n "$LINE4" ] && LINE4+="$SEP" || LINE4+="${TEAL}</>${RESET} "
-    LINE4+="${GRAY}${CX_SEC_LABEL} ${RESET}${CX_SEC_COLOR}[${CX_SEC_BAR}] $(fmt_pct $CX_SEC)${RESET} ${GRAY}->${RESET} ${CYAN}${CX_SEC_RST}${RESET}"
-  fi
+render = runpy.run_path(sys.argv[1]).get("render_cached")
+if render is not None:
+    render()
+' "$CODEX_HELPER" 2>/dev/null)
+  while IFS='|' read -r label pct reset_at window; do
+    if [ -n "$LINE4" ]; then
+      LINE4+="$SEP"
+    else
+      LINE4+="${TEAL}</>${RESET} "
+    fi
+    color=$(rl_color_timed "$pct" "$reset_at" "$window")
+    bar=$(rl_bar "$pct")
+    LINE4+="${GRAY}${label} ${RESET}${color}[${bar}] $(fmt_pct "$pct")${RESET}"
+    if [ "$reset_at" -gt 0 ]; then
+      LINE4+=" ${GRAY}->${RESET} ${CYAN}$(fmt_reset "$reset_at")${RESET}"
+    fi
+  done < <(jq -r '
+    def uint(max):
+      if type == "number" and . >= 0 and . <= max and . == floor then . else 0 end;
+    . as $quota
+    | ("primary", "secondary") as $key
+    | select($quota["has_" + $key] == true)
+    | ($quota[$key + "_pct"] | select(type == "number" and . >= 0 and . <= 100) | floor) as $pct
+    | ($quota[$key + "_window_secs"] | uint(999999999)) as $window
+    | ($quota[$key + "_reset_at"] | uint(999999999999999)) as $reset
+    | ($quota._cached_at | if type == "number" then floor else 0 end | uint(999999999999999)) as $sample
+    | ($quota[$key + "_reset_secs"] | uint(999999999)) as $relative
+    | [
+        (if $window == 18000 then "5h" elif $window == 604800 then "7d" else $key end),
+        $pct,
+        (if $reset > 0 then $reset elif $sample > 0 and $relative > 0 then $sample + $relative else 0 end),
+        $window
+      ] | join("|")
+  ' <<< "$CODEX_QUOTA" 2>/dev/null)
 fi
 
 # ── Output ────────────────────────────────────────────────
-if [ -n "$LINE3" ] && [ -n "$LINE4" ]; then
-  printf "%b\n%b\n%b\n%b\n" "$LINE1" "$LINE2" "$LINE3" "$LINE4"
-elif [ -n "$LINE3" ]; then
-  printf "%b\n%b\n%b\n" "$LINE1" "$LINE2" "$LINE3"
-elif [ -n "$LINE4" ]; then
-  printf "%b\n%b\n%b\n" "$LINE1" "$LINE2" "$LINE4"
-else
-  printf "%b\n%b\n" "$LINE1" "$LINE2"
-fi
+printf '%s\n' "$LINE1" "$LINE2"
+[ -z "$LINE3" ] || printf '%s\n' "$LINE3"
+[ -z "$LINE4" ] || printf '%s\n' "$LINE4"
