@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read Codex quota and refresh the local cache outside the statusline."""
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -45,17 +46,8 @@ def load_cache(account_id, path=None, max_age=CACHE_TTL):
         if (data.get("_account_id") == account_id
                 and type(timestamp) in (int, float)
                 and 0 <= now - timestamp < max_age):
-            for key in ("primary", "secondary"):
-                if data.get(f"has_{key}") is not True:
-                    continue
-                reset = data.get(f"{key}_reset_at")
-                relative = data.get(f"{key}_reset_secs")
-                if valid_reset(reset, 999999999999999):
-                    if now >= reset:
-                        return None
-                elif valid_reset(relative, 999999999):
-                    if now >= int(timestamp) + relative:
-                        return None
+            if sample_expired(data, now, timestamp):
+                return None
             if path is None and now - timestamp >= CACHE_TTL:
                 data["stale"] = True
             return data
@@ -66,6 +58,24 @@ def load_cache(account_id, path=None, max_age=CACHE_TTL):
 
 def valid_reset(value, maximum):
     return type(value) in (int, float) and 0 < value <= maximum and int(value) == value
+
+
+def sample_expired(data, now, timestamp):
+    for key in ("primary", "secondary"):
+        if data.get(f"has_{key}") is not True:
+            continue
+        reset = data.get(f"{key}_reset_at")
+        relative = data.get(f"{key}_reset_secs")
+        if valid_reset(reset, 999999999999999):
+            if now >= reset:
+                return True
+        elif valid_reset(relative, 999999999) and now >= int(timestamp) + relative:
+            return True
+    return False
+
+
+def token_fingerprint(token):
+    return hashlib.sha256(token.encode()).hexdigest()[:16]
 
 
 def write_cache(path, data):
@@ -128,6 +138,8 @@ def fetch_quota(credentials=None):
         "plan_type": raw.get("plan_type", "unknown"),
     }
 
+    if sample_expired(result, sampled_at, sampled_at):
+        raise ValueError("Codex quota response already expired")
     write_cache(CACHE_FILE, result)
     return result
 
@@ -145,7 +157,8 @@ def refresh(credentials):
         if error.code not in (401, 403):
             raise
         error.close()
-        write_cache(retry_path, {**retry, "error": "auth"})
+        write_cache(retry_path, {**retry, "error": "auth",
+                                 "_token_fingerprint": token_fingerprint(credentials[0])})
         return {"error": "auth"}
     os.unlink(retry_path)
     return result
@@ -170,8 +183,9 @@ def quota(background):
         retry = load_cache(account_id, CACHE_FILE + ".retry", AUTH_RETRY_DELAY)
         if retry is not None:
             if retry.get("error") == "auth":
-                return {"error": "auth"}
-            if time.time() - retry["_cached_at"] < RETRY_DELAY:
+                if retry.get("_token_fingerprint") == token_fingerprint(credentials[0]):
+                    return {"error": "auth"}
+            elif time.time() - retry["_cached_at"] < RETRY_DELAY:
                 return cached
         if not background:
             return refresh(credentials)

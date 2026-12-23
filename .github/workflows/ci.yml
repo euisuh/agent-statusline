@@ -24,7 +24,7 @@ jobs:
       - name: ShellCheck
         run: shellcheck -S warning statusline-render.sh statusline.*.sh tests/test.sh
       - name: python syntax
-        run: python3 -m py_compile codex_quota.py
+        run: python3 -m py_compile codex_quota.py usage_spend.py
       - name: Python unit tests
         run: python3 -m unittest discover -s tests -p "test_*.py"
       - name: sample-input test

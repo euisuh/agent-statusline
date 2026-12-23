@@ -3,6 +3,7 @@
 cache_root="${XDG_CACHE_HOME:-}"
 [[ "$cache_root" = /* ]] || cache_root="$HOME/.cache"
 cache_dir="$cache_root/agent-statusline"
+USAGE_HELPER="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/usage_spend.py"
 CODEX_HELPER="$HOME/.claude/codex_quota.py"
 
 cache_mode() {
@@ -76,34 +77,12 @@ NOW_EPOCH=$(date +%s)
 
 # ── Monthly spend from ~/.claude/usage.jsonl ─────────────
 sum_monthly_spend() {
-  local total last_byte complete_lines=-1
-  last_byte=$(tail -c 1 "$USAGE_FILE" | od -An -tu1) || return 1
-  if [[ -n "$last_byte" && ! "$last_byte" =~ ^[[:space:]]*10$ ]]; then
-    complete_lines=$(wc -l < "$USAGE_FILE") || return 1
-  fi
-  total=$(jq -nRe --arg month "$THIS_MONTH" --argjson complete "$((complete_lines))" '
-    def valid_cost: type == "number" and isfinite and (isnan | not) and . >= 0;
-    def parse($line; $partial):
-      try ($line | fromjson) catch
-        (if $partial or ($line | test("^\\s*$")) then {} else error(.) end);
-    def records:
-      if $complete < 0 then inputs | parse(.; false)
-      else foreach inputs as $line (0; . + 1; parse($line; . == $complete + 1))
-      end;
-    reduce records as $record (0;
-      if ($record | type) != "object" then error("Expected a usage record")
-        elif ($record.timestamp | type == "string" and startswith($month)) then
-          . + ($record | if .costUSD | valid_cost then .costUSD
-                         elif .cost_usd | valid_cost then .cost_usd else 0 end)
-        else . end)
-    | select(valid_cost)
-  ' "$USAGE_FILE" 2>/dev/null) || return 1
-  LC_ALL=C awk -v cost="$total" 'BEGIN { printf "%.3f", cost }'
+  python3 -I "$USAGE_HELPER" display "$USAGE_FILE" "$THIS_MONTH"
 }
 
 usage_identity() {
-  stat -c '%d:%i:%s:%y:%z' "$USAGE_FILE" 2>/dev/null ||
-    stat -f '%d:%i:%z:%.9Fm:%.9Fc' "$USAGE_FILE" 2>/dev/null
+  stat -L -c '%d:%i:%s:%y:%z' "$USAGE_FILE" 2>/dev/null ||
+    stat -L -f '%d:%i:%z:%.9Fm:%.9Fc' "$USAGE_FILE" 2>/dev/null
 }
 
 monthly_spend() (
@@ -129,7 +108,7 @@ monthly_spend() (
      [[ "$version" = 4 && "$month" = "$THIS_MONTH" &&
         "$stamp" =~ ^(0|[1-9][0-9]{0,14})$ && "$cost" =~ ^[0-9]+[.][0-9]{3}$ ]] &&
      (( stamp <= NOW_EPOCH )) &&
-     { { [[ "${1:-}" != strict ]] && (( NOW_EPOCH - stamp < 60 )); } ||
+     { (( NOW_EPOCH - stamp < 60 )) ||
        { (( NOW_EPOCH - stamp < 3600 )) && [[ -n "$current" && "$ident" = "$current" ]]; }; }; then
     printf '%s' "$cost"
     return
@@ -137,7 +116,7 @@ monthly_spend() (
 
   total=$(sum_monthly_spend) || return 1
   if [[ -z "$current" || "$current" != "$(usage_identity)" ]]; then
-    [[ "${1:-}" != strict ]] && printf '%s' "$total"
+    printf '%s' "$total"
     return
   fi
   if [[ ! -e monthly-spend || -f monthly-spend ]] && [[ ! -L monthly-spend ]] &&
@@ -160,23 +139,21 @@ if [[ "${1:-}" = --budget-guard ]]; then
   fi
   [[ -f "$USAGE_FILE" ]] || exit 0
   THIS_MONTH=$(date -u +%Y-%m)
-  total=$(monthly_spend strict 2>/dev/null) || exit 0
-  [[ "$total" =~ ^[0-9]+[.][0-9]{3}$ ]] || exit 0
-  jq -cn --argjson limit "$2" --arg total "$total" --arg month "$THIS_MONTH" '
-    select(($total | tonumber) >= $limit)
-    | {hookSpecificOutput: {
-        hookEventName: "PreToolUse",
-        permissionDecision: "deny",
-        permissionDecisionReason: ("Logged spend for " + $month + " (UTC) is $" + $total +
-                                   ", reaching the $" + ($limit | tostring) + " budget.")
-      }}'
-  exit $?
+  exec python3 -I "$USAGE_HELPER" --budget-guard "$USAGE_FILE" "$THIS_MONTH" "$cache_dir" "$NOW_EPOCH" "$2"
+fi
+
+if [[ "${1:-}" = --report ]]; then
+  if [[ $# -gt 2 || ( $# = 2 && ! "$2" =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ ) ]]; then
+    echo 'Usage: --report [YYYY-MM]' >&2
+    exit 1
+  fi
+  exec python3 -I "$USAGE_HELPER" --report "$USAGE_FILE" "${2:-$(date -u +%Y-%m)}" "$NOW_EPOCH"
 fi
 
 input=$(cat)
 
 display_text() {
-  printf '%s' "$1" | jq -Rsj 'gsub("[\\p{Cc}\u2028-\u202e\u2066-\u2069]"; "?")'
+  printf '%s' "$1" | jq -Rsj '.[0:512] | gsub("[\\p{Cc}\u2028-\u202e\u2066-\u2069]"; "?")'
 }
 
 read_flag() {
@@ -238,7 +215,7 @@ while IFS= read -r -d '' field; do FIELDS+=("$field"); done < <(
     def positive: uint | if . != null and . > 0 then . else "" end;
     def pct: if type == "number" then floor else . end;
     def text(default):
-      if type == "string" then gsub("[\\p{Cc}\u2028-\u202e\u2066-\u2069]"; "?")
+      if type == "string" then .[0:512] | gsub("[\\p{Cc}\u2028-\u202e\u2066-\u2069]"; "?")
       else default end;
     def path: if type == "string" and (index("\u0000") == null) then . else "" end;
     .[0] | [

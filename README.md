@@ -14,6 +14,7 @@ reference if you want to build your own statusline from scratch.
 - `statusline-render.sh` - shared renderer and theme definitions
 - `statusline.ascii-current.sh` - ASCII entry point
 - `statusline.fancy-unicode.sh` - Unicode entry point
+- `usage_spend.py` - shared usage reader for monthly spend, the budget guard, and reports
 - `codex_quota.py` - optional script that fetches Codex rate limit quota (LINE4)
 - `settings.example.json` - sanitized Claude settings example
 
@@ -58,7 +59,7 @@ The ASCII theme uses:
 
 ## Requirements
 
-`bash` and `jq`. `codex_quota.py` needs Python 3 and is optional.
+`bash` and `jq`. Spend features and the optional Codex helper need Python 3.8 or newer.
 
 ## Try it without Claude
 
@@ -84,7 +85,7 @@ Run the same checks as CI from the repo root.
 bash tests/test.sh
 python3 -m unittest discover -s tests -p 'test_*.py'
 shellcheck -S warning statusline-render.sh statusline.*.sh tests/test.sh
-python3 -m py_compile codex_quota.py
+python3 -m py_compile codex_quota.py usage_spend.py
 ```
 
 The terminal regression harness in `tests/test_renderers.py` runs both variants
@@ -102,8 +103,9 @@ latency over 20 empty-input renders per variant. Add `--max-ms 500` to fail if
 any render exceeds 500 ms. Use `--large-worktree` to include Git status in a
 temporary repository with 50,000 untracked files in one directory. CI allows
 1,000 ms per render for this scenario. Use `--large-usage-log` to time a cold
-render and 20 cached renders per variant against 100,000 usage records.
-`--max-ms` applies to cold and cached renders, with a 1,000 ms budget in CI.
+render and 20 cached renders per variant against 100,000 usage records. It also
+times a budget check after appending one record and verifies the new denial.
+`--max-ms` applies to all timed calls, with a 1,000 ms budget in CI.
 All benchmarks run offline.
 
 ## Git status
@@ -128,12 +130,12 @@ returns more than 1,000 status lines, the renderer shows `git unknown`.
 
 ## Install
 
-Copy the shared renderer and the entry point for your preferred theme. The two
-files go in the same directory. Keep the existing Claude command when updating
+Copy the shared renderer, usage helper, and entry point for your preferred theme
+into the same directory. Keep the existing Claude command when updating
 an installation.
 
 ```sh
-cp statusline-render.sh ~/.claude/
+cp statusline-render.sh usage_spend.py ~/.claude/
 cp statusline.ascii-current.sh ~/.claude/statusline.sh
 chmod +x ~/.claude/statusline.sh
 ```
@@ -193,7 +195,9 @@ Recommended values:
 - `120` - quieter if you only need occasional updates
 
 Both variants read monthly spend from `~/.claude/usage.jsonl`. They sum
-finite, nonnegative numeric costs for the current UTC month. A malformed
+finite, nonnegative numeric costs for the current UTC month. ISO timestamps
+with offsets are converted to UTC. Date-only values and timestamps without an
+offset are interpreted as UTC. A malformed
 final line without a newline is treated as an append in progress. Other
 malformed records hide monthly spend on the next scan. Dollar amounts use a
 decimal point regardless of locale.
@@ -241,10 +245,31 @@ matcher for your workflow. [Claude Code hook settings](https://code.claude.com/d
 }
 ```
 
-The guard uses the same monthly total as the statusline and rechecks changed
-logs immediately. A missing or unreadable log leaves the tool decision to
-Claude Code. This guard applies to matching tool calls and depends on how
-promptly your usage logger records cost.
+The guard compares unrounded spend with the limit. After its first scan, it
+reads only new bytes from append-only logs and waits for a newline before
+counting a record. It rescans after rotation, truncation, same-size edits,
+UTC month rollover, or an hour. If a writer changes the file during a check,
+the guard retries, keeps a denial confirmed by the scanned records, and asks
+you to retry the tool call if the log remains unstable.
+
+A missing or unreadable log leaves the decision to Claude Code. The guard
+skips malformed complete lines and reports their count through
+`systemMessage` when it has usable records for the month. Its coverage
+depends on how promptly your usage logger records cost.
+
+### Spend report
+
+```sh
+bash ~/.claude/statusline.sh --report
+bash ~/.claude/statusline.sh --report 2033-05
+```
+
+The offline report shows logged spend, the daily average, and the projected
+month-end spend at the current pace. It defaults to the current UTC month.
+Usage log writers can attach string fields named `project`, `branch`, and
+`model` to each record for spend breakdowns. Existing records count toward
+the totals and appear under **(untagged)** where a field is absent. The
+report skips malformed complete lines and shows their count.
 
 ## Codex Quota (LINE4)
 
@@ -279,8 +304,9 @@ The helper queries the unofficial `https://chatgpt.com/backend-api/codex/usage`
 endpoint and rejects redirects. A sample is fresh for five minutes and expires
 at the earliest known reset. A background worker has up to ten seconds to
 refresh it. HTTP 401 or 403 shows `(codex login needed)` and delays refresh
-for 15 minutes from the failed attempt. Other failures back off for one
-minute. During ordinary refresh or backoff, a sample under one hour old stays
+for up to 15 minutes from the failed attempt. Signing in with a new token
+clears that delay. Other failures, including already-expired quota samples,
+back off for one minute. During ordinary refresh or backoff, a sample under one hour old stays
 visible with a dim `(stale)` marker until its earliest known reset. Countdown
 text updates on each render. Cache entries are matched to the signed-in account.
 

@@ -58,6 +58,12 @@ class TerminalFixture:
             f"def render_cached():\n    print({payload!r})\n"
         )
 
+    def usage_command(self, *args, cache=None):
+        env = dict(GIT_ENV, HOME=str(self.home), XDG_CACHE_HOME=str(cache or self.home / ".cache"),
+                   PATH=f'{self.home}{os.pathsep}{os.environ["PATH"]}')
+        return subprocess.run(["bash", str(RENDERERS[0]), *args], env=env, input="{}",
+                              capture_output=True, text=True, check=True, timeout=5).stdout
+
     def render(self, renderer, payload, columns=80, trusted=None, color=False, **env_overrides):
         env = dict(GIT_ENV, HOME=str(self.home), COLUMNS=str(columns),
                    PATH=f'{self.home}{os.pathsep}{os.environ["PATH"]}',
@@ -298,6 +304,59 @@ class RendererTests(unittest.TestCase):
         unavailable = guard("5")
         self.assertEqual((unavailable.returncode, unavailable.stdout), (0, ""))
         self.assertEqual(guard("0").returncode, 1)
+
+    def test_guard_skips_malformed_lines_and_compares_unrounded_utc_spend(self):
+        self.terminal.write_usage(
+            '{"timestamp":"2033-04-30T23:30:00-01:00","costUSD":4.9996}\n'
+            '{bad\n'
+            '{"timestamp":"2033-05-01T00:00:00+01:00","costUSD":100}\n'
+        )
+        warning = json.loads(self.terminal.usage_command("--budget-guard", "5"))
+        self.assertIn("1 malformed", warning["systemMessage"])
+        self.assertNotIn("hookSpecificOutput", warning)
+        usage = self.terminal.claude / "usage.jsonl"
+        with usage.open("a") as log:
+            log.write(f'{{"timestamp":"{MONTH}-01","costUSD":0.001}}')
+        self.assertEqual(json.loads(self.terminal.usage_command("--budget-guard", "5")), warning)
+        with usage.open("a") as log:
+            log.write("\n")
+        denied = json.loads(self.terminal.usage_command("--budget-guard", "5"))
+        self.assertEqual(denied["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertEqual(denied["systemMessage"], warning["systemMessage"])
+
+    def test_symlinked_usage_tracks_target_changes(self):
+        usage = self.terminal.claude / "usage.jsonl"
+        target = self.terminal.home / "actual.jsonl"
+        usage.symlink_to(target)
+        self.terminal.write_usage(f'{{"timestamp":"{MONTH}-01","costUSD":4}}\n')
+        self.assertEqual(self.terminal.usage_command("--budget-guard", "5"), "")
+        self.assertIn("$4.000", self.terminal.render(RENDERERS[0], {})[2])
+        self.terminal.write_usage(f'{{"timestamp":"{MONTH}-01","costUSD":5}}\n')
+        self.assertIn('"deny"', self.terminal.usage_command("--budget-guard", "5"))
+        self.terminal.set_time(NOW + 60)
+        self.assertIn("$5.000", self.terminal.render(RENDERERS[0], {})[2])
+
+    def test_long_model_label_is_bounded_before_display(self):
+        for renderer in RENDERERS:
+            lines = self.terminal.render(renderer, {"model": {"display_name": "x" + "\n" * 16000}})
+            self.assertIn("x?", lines[0])
+            self.assertLess(len(lines[0]), 600)
+
+    def test_usage_report_attributes_and_escapes_labels(self):
+        self.terminal.write_usage(
+            f'{{"timestamp":"{MONTH}-01","costUSD":2,"project":"demo","branch":"main","model":"A"}}\n'
+            f'{{"timestamp":"{MONTH}-02","cost_usd":3,"project":"demo","model":"B\\u001b"}}\n'
+            '{bad\n'
+        )
+        report = self.terminal.usage_command("--report")
+        self.assertIn(f"{MONTH} UTC spend  $5.000", report)
+        self.assertIn('Project\n  $5.000  "demo"', report)
+        self.assertIn('Branch\n  $3.000  (untagged)\n  $2.000  "main"', report)
+        self.assertIn(r'"B\u001b"', report)
+        self.assertIn("Daily average", report)
+        self.assertIn("Month-end pace", report)
+        self.assertIn("Skipped 1 malformed", report)
+        self.assertIn("2033-04 UTC spend  $0.000", self.terminal.usage_command("--report", "2033-04"))
 
     def test_cap_forecast_only_when_pace_hits_limit_before_reset(self):
         def limits(pct):
@@ -609,8 +668,6 @@ def benchmark(samples, max_ms, large_worktree=False, large_usage_log=False):
         fixture = TerminalFixture(directory)
         payload = {}
         trusted = None
-        if large_usage_log:
-            fixture.write_usage(f'{{"timestamp":"{MONTH}-01","costUSD":0.125}}\n' * 100_000)
         if large_worktree:
             trusted = fixture.home / "worktree"
             subprocess.run(["git", "init", "-q", str(trusted)], env=GIT_ENV, check=True)
@@ -620,6 +677,8 @@ def benchmark(samples, max_ms, large_worktree=False, large_usage_log=False):
                 (untracked / str(index)).touch()
             payload = {"workspace": {"current_dir": str(trusted)}}
         for renderer in RENDERERS:
+            if large_usage_log:
+                fixture.write_usage(f'{{"timestamp":"{MONTH}-01","costUSD":0.125}}\n' * 100_000)
             cache_root = fixture.home / renderer.stem
             durations = []
             for _ in range(samples + int(large_usage_log)):
@@ -638,6 +697,19 @@ def benchmark(samples, max_ms, large_worktree=False, large_usage_log=False):
                 print(f"{renderer.name} (100,000 usage records): cold {cold:.1f} ms")
                 if max_ms is not None and cold > max_ms:
                     print(f"{renderer.name} cold render exceeded the {max_ms:g} ms budget", file=sys.stderr)
+                    exceeded = True
+                usage = fixture.claude / "usage.jsonl"
+                fixture.usage_command("--budget-guard", "12500", cache=cache_root)
+                started = time.perf_counter()
+                with usage.open("a") as log:
+                    log.write(f'{{"timestamp":"{MONTH}-01","costUSD":1}}\n')
+                decision = json.loads(fixture.usage_command("--budget-guard", "12501", cache=cache_root))
+                appended = (time.perf_counter() - started) * 1000
+                if decision["hookSpecificOutput"]["permissionDecision"] != "deny":
+                    raise AssertionError("Expected the guard to count the new record")
+                print(f"{renderer.name} guard after append: {appended:.1f} ms")
+                if max_ms is not None and appended > max_ms:
+                    print(f"{renderer.name} guard exceeded the {max_ms:g} ms budget", file=sys.stderr)
                     exceeded = True
             slowest = max(durations)
             scenario = ("50,000 untracked files" if large_worktree

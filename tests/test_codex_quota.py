@@ -199,6 +199,31 @@ class CodexQuotaTests(unittest.TestCase):
                     worker.assert_called_once()
                 self.cache_file.unlink()
 
+    def test_relogin_to_same_account_retries_immediately(self):
+        self.urlopen.side_effect = HTTPError(codex_quota.API_URL, 401, "auth", {}, None)
+        self.assertEqual(codex_quota.quota(background=False), {"error": "auth"})
+        self.auth_file.write_text(json.dumps({
+            "tokens": {"access_token": "replacement", "account_id": "a"},
+        }))
+        self.urlopen.side_effect = None
+        self.response.read.return_value = b'{"rate_limit":{"primary_window":{"used_percent":12}}}'
+        self.assertEqual(codex_quota.quota(background=False)["primary_pct"], 12)
+        self.assertEqual(self.urlopen.call_count, 2)
+
+    def test_expired_response_preserves_cache_and_backoff(self):
+        sample = {"_cached_at": 600, "_account_id": "a", "primary_pct": 37,
+                  "has_primary": True, "primary_reset_at": 1500}
+        self.cache_file.write_text(json.dumps(sample))
+        self.response.read.return_value = (
+            b'{"rate_limit":{"primary_window":{"used_percent":12,"reset_at":1000}}}'
+        )
+        with patch.object(codex_quota.time, "time", return_value=1000):
+            with self.assertRaisesRegex(ValueError, "already expired"):
+                codex_quota.quota(background=False)
+            self.assertEqual(codex_quota.quota(background=True)["primary_pct"], 37)
+        self.assertEqual(json.loads(self.cache_file.read_text()), sample)
+        self.urlopen.assert_called_once()
+
     def test_stale_sample_prints_during_refresh_and_backoff(self):
         sample = {
             "_account_id": "a", "_cached_at": 600,
