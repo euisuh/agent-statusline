@@ -1,5 +1,7 @@
 """Read local JSONL spend for the statusline, budget hook, and terminal report."""
 import calendar
+import fcntl
+import hashlib
 from collections import defaultdict
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -198,7 +200,53 @@ def report(path, month, today):
         print(f"Skipped {bad} malformed usage log line(s).")
 
 
+def log_usage(path, state_dir, now, branch, payload):
+    """Append the session's cost delta since the last render as one JSONL record."""
+    data = json.loads(payload, parse_float=Decimal)
+    session = data.get("session_id")
+    cost = (data.get("cost") or {}).get("total_cost_usd")
+    if not isinstance(session, str) or not session or isinstance(cost, bool) \
+            or not isinstance(cost, (int, Decimal)) or not 0 <= cost <= 10**12:
+        return
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = state_dir.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        return
+    state = state_dir / ("logged-" + hashlib.sha256(session.encode()).hexdigest()[:32])
+    fd = os.open(state, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+") as file:
+        fcntl.flock(file, fcntl.LOCK_EX)
+        try:
+            last = Decimal(file.read().strip() or 0)
+        except ArithmeticError:
+            last = Decimal(0)
+        # A counter that went down means a new or resumed session: count from zero.
+        delta = Decimal(cost) - (last if last <= cost else 0)
+        if delta > 0:
+            record = {"timestamp": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                      "costUSD": float(delta), "session_id": session}
+            for field, value in (("project", (data.get("workspace") or {}).get("project_dir")),
+                                 ("branch", branch), ("model", (data.get("model") or {}).get("display_name"))):
+                if isinstance(value, str) and value:
+                    record[field] = os.path.basename(value.rstrip("/")) if field == "project" else value[:160]
+            line = (json.dumps(record) + "\n").encode()
+            append = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            try:
+                os.write(append, line)
+            finally:
+                os.close(append)
+        file.seek(0)
+        file.truncate()
+        file.write(str(cost))
+
+
 def main():
+    if sys.argv[1] == "log":
+        try:
+            log_usage(Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4]), sys.argv[5], sys.stdin.read())
+        except (OSError, ValueError, ArithmeticError, RecursionError, AttributeError):
+            pass
+        return 0
     mode, filename, month, *args = sys.argv[1:]
     path = Path(filename)
     try:

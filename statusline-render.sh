@@ -381,6 +381,11 @@ FOLDER="${CWD##*/}"
 FOLDER=$(display_text "$FOLDER")
 GIT_BRANCH=$(display_text "$GIT_BRANCH")
 
+# Opt-in built-in usage logger; leave unset if another tool already writes the log.
+if [ "${STATUSLINE_LOG_USAGE:-}" = 1 ]; then
+  printf '%s' "$input" | python3 -I "$USAGE_HELPER" log "$USAGE_FILE" "$cache_dir" "$NOW_EPOCH" "$GIT_BRANCH" >/dev/null 2>&1 || true
+fi
+
 # ── Line 1: Model · Context · Cost · Time ────────────────
 SEP="${GRAY} ${SEPARATOR} ${RESET}"
 CTX_PCT_FMT=$(printf "%3d%%" "$CTX_PCT")

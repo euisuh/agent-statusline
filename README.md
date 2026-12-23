@@ -194,7 +194,13 @@ Recommended values:
 - `60` - good default for quota, cost, and git state
 - `120` - quieter if you only need occasional updates
 
-Both variants read monthly spend from `~/.claude/usage.jsonl`. They sum
+Both variants read monthly spend from `~/.claude/usage.jsonl`. If nothing else
+writes that file, set `STATUSLINE_LOG_USAGE=1` in the statusline command's
+environment. Each render then appends the change in `cost.total_cost_usd` per
+`session_id`, tagged with `project`, `branch`, and `model`, so the spend row,
+`--budget-guard`, and `--report` work without a separate logger. Leave it unset
+if another tool already logs, or spend is counted twice.
+ They sum
 finite, nonnegative numeric costs for the current UTC month. ISO timestamps
 with offsets are converted to UTC. Date-only values and timestamps without an
 offset are interpreted as UTC. A malformed
