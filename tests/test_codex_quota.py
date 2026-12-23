@@ -172,6 +172,105 @@ class CodexQuotaTests(unittest.TestCase):
         worker.assert_not_called()
         self.urlopen.assert_called_once()
 
+    def test_auth_failure_is_reported_until_retry_and_success_clears_it(self):
+        for code in (401, 403):
+            with self.subTest(code=code):
+                start = 1000
+                self.urlopen.side_effect = HTTPError(codex_quota.API_URL, code, "auth", {}, None)
+                with patch.object(codex_quota.time, "time", return_value=start):
+                    self.assertEqual(codex_quota.refresh(("t", "a")), {"error": "auth"})
+                with (patch.object(codex_quota.time, "time", return_value=start + 899),
+                      patch.object(codex_quota.subprocess, "Popen") as worker,
+                      patch("sys.stdout", new_callable=io.StringIO) as output):
+                    codex_quota.render_cached()
+                    self.assertEqual(json.loads(output.getvalue()), {"error": "auth"})
+                    worker.assert_not_called()
+
+                self.urlopen.side_effect = None
+                self.response.read.return_value = json.dumps({
+                    "rate_limit": {"primary_window": {"used_percent": 10, "reset_after_seconds": 1}},
+                }).encode()
+                with patch.object(codex_quota.time, "time", return_value=start + 900):
+                    self.assertEqual(codex_quota.quota(background=False)["primary_pct"], 10)
+                    self.assertFalse(self.cache_file.with_suffix(".json.retry").exists())
+                with (patch.object(codex_quota.time, "time", return_value=start + 901),
+                      patch.object(codex_quota.subprocess, "Popen") as worker):
+                    self.assertIsNone(codex_quota.quota(background=True))
+                    worker.assert_called_once()
+                self.cache_file.unlink()
+
+    def test_relogin_to_same_account_retries_immediately(self):
+        self.urlopen.side_effect = HTTPError(codex_quota.API_URL, 401, "auth", {}, None)
+        self.assertEqual(codex_quota.quota(background=False), {"error": "auth"})
+        self.auth_file.write_text(json.dumps({
+            "tokens": {"access_token": "replacement", "account_id": "a"},
+        }))
+        self.urlopen.side_effect = None
+        self.response.read.return_value = b'{"rate_limit":{"primary_window":{"used_percent":12}}}'
+        self.assertEqual(codex_quota.quota(background=False)["primary_pct"], 12)
+        self.assertEqual(self.urlopen.call_count, 2)
+
+    def test_expired_response_preserves_cache_and_backoff(self):
+        sample = {"_cached_at": 600, "_account_id": "a", "primary_pct": 37,
+                  "has_primary": True, "primary_reset_at": 1500}
+        self.cache_file.write_text(json.dumps(sample))
+        self.response.read.return_value = (
+            b'{"rate_limit":{"primary_window":{"used_percent":12,"reset_at":1000}}}'
+        )
+        with patch.object(codex_quota.time, "time", return_value=1000):
+            with self.assertRaisesRegex(ValueError, "already expired"):
+                codex_quota.quota(background=False)
+            self.assertEqual(codex_quota.quota(background=True)["primary_pct"], 37)
+        self.assertEqual(json.loads(self.cache_file.read_text()), sample)
+        self.urlopen.assert_called_once()
+
+    def test_stale_sample_prints_during_refresh_and_backoff(self):
+        sample = {
+            "_account_id": "a", "_cached_at": 600,
+            "has_primary": True, "primary_pct": 37, "primary_reset_at": 1500,
+        }
+        self.cache_file.write_text(json.dumps(sample))
+        with (patch.object(codex_quota.time, "time", return_value=1000),
+              patch.object(codex_quota.subprocess, "Popen") as worker,
+              patch("sys.stdout", new_callable=io.StringIO) as output):
+            codex_quota.main(background=True)
+            worker.assert_called_once()
+            printed = json.loads(output.getvalue())
+            self.assertEqual(printed["primary_pct"], 37)
+            self.assertIs(printed["stale"], True)
+            self.assertNotIn("_account_id", printed)
+
+            self.response.read.return_value = b"{}"
+            with self.assertRaisesRegex(ValueError, "no valid windows"):
+                codex_quota.refresh(("t", "a"))
+            self.assertEqual(json.loads(self.cache_file.read_text()), sample)
+            self.assertIs(codex_quota.quota(background=True)["stale"], True)
+            worker.assert_called_once()
+
+    def test_absolute_and_relative_reset_boundaries(self):
+        for fields in ({"primary_reset_at": 1100, "primary_reset_secs": 900},
+                       {"primary_reset_secs": 100}):
+            self.cache_file.write_text(json.dumps({
+                "_account_id": "a", "_cached_at": 1000.5,
+                "has_primary": True, "primary_pct": 100,
+                "has_secondary": True, "secondary_pct": 20, "secondary_reset_at": 1400,
+                **fields,
+            }))
+            for timestamp, available in ((1099.99, True), (1100, False), (1101, False)):
+                with (self.subTest(fields=fields, timestamp=timestamp),
+                      patch.object(codex_quota.time, "time", return_value=timestamp)):
+                    for max_age in (codex_quota.CACHE_TTL, codex_quota.MAX_CACHE_AGE):
+                        sample = codex_quota.load_cache("a", max_age=max_age)
+                        self.assertEqual(sample is not None, available)
+
+    def test_stale_age_limit(self):
+        self.cache_file.write_text(json.dumps({
+            "_account_id": "a", "_cached_at": 1000,
+            "has_primary": True, "primary_pct": 37,
+        }))
+        with patch.object(codex_quota.time, "time", return_value=4600):
+            self.assertIsNone(codex_quota.load_cache("a", max_age=codex_quota.MAX_CACHE_AGE))
+
     def test_background_refresh_hands_off_lock_and_detaches_io(self):
         import fcntl
         import os
@@ -192,6 +291,66 @@ class CodexQuotaTests(unittest.TestCase):
             worker.assert_called_once()
             fcntl.flock(inherited[0], fcntl.LOCK_UN)
         self.urlopen.assert_not_called()
+
+    def test_real_worker_holds_lock_until_exit(self):
+        import fcntl
+        import http.server
+        import subprocess
+        import threading
+
+        body = json.dumps({"rate_limit": {"primary_window": {
+            "used_percent": 55, "reset_after_seconds": 3000,
+            "reset_at": 4102444800, "limit_window_seconds": 18000}}}).encode()
+        hits = []
+
+        class Slow(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(1)
+                time.sleep(1)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Slow)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/"
+        # Run the real worker file with test paths/URL swapped in; keeps -I, pass_fds and alarm.
+        runner = (
+            "import re,sys;src=open(sys.argv[1]).read();"
+            "src=re.sub(r'^(CACHE_FILE|AUTH_FILE|API_URL) = .*$',"
+            "lambda m:m.group(1)+' = '+repr(sys.argv[{'CACHE_FILE':2,'AUTH_FILE':3,'API_URL':4}[m.group(1)]]),"
+            "src,flags=re.M);sys.argv=[sys.argv[1],'--refresh-worker'];"
+            "exec(compile(src,'codex_quota.py','exec'),{'__name__':'__main__','__file__':'codex_quota.py'})"
+        )
+        started = []
+        real_popen = subprocess.Popen
+
+        def launch(args, **kwargs):
+            argv = [args[0], "-I", "-c", runner, args[2],
+                    str(self.cache_file), str(self.auth_file), url]
+            started.append(real_popen(argv, **kwargs))
+            return started[-1]
+
+        self.cache_file.write_text(json.dumps({
+            "_account_id": "a", "_cached_at": time.time() - 400,
+            "has_primary": True, "primary_pct": 10,
+            "primary_reset_at": 4102444800}))
+        with patch.object(codex_quota.subprocess, "Popen", side_effect=launch):
+            first = codex_quota.quota(background=True)
+            second = codex_quota.quota(background=True)
+        self.assertEqual((first["primary_pct"], second["primary_pct"]), (10, 10))
+        self.assertEqual(len(started), 1)
+        self.assertEqual(started[0].wait(timeout=15), 0)
+        self.assertEqual(len(hits), 1)
+        with open(str(self.cache_file) + ".lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertEqual(codex_quota.quota(background=True)["primary_pct"], 55)
 
     def test_failed_atomic_replace_preserves_cache(self):
         self.cache_file.write_text("original")

@@ -1,0 +1,407 @@
+"""Read local JSONL spend for the statusline, budget hook, and terminal report."""
+import calendar
+import fcntl
+import hashlib
+from collections import defaultdict
+from datetime import date, datetime, timezone
+from decimal import Decimal
+import json
+import os
+import re
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import time
+
+
+MAX_RECORD = 1024 * 1024
+
+
+def utc_month(timestamp):
+    if not isinstance(timestamp, str):
+        raise ValueError("Expected a timestamp")
+    if len(timestamp) == 10:
+        return date.fromisoformat(timestamp).isoformat()[:7]
+    if timestamp.endswith("Z"):
+        timestamp = timestamp[:-1] + "+00:00"
+    value = datetime.fromisoformat(timestamp)
+    if value.tzinfo is not None:
+        value = value.astimezone(timezone.utc)
+    return value.date().isoformat()[:7]
+
+
+def record_cost(record):
+    for key in ("costUSD", "cost_usd"):
+        value = record.get(key)
+        if type(value) is int:
+            value = Decimal(value)
+        if isinstance(value, Decimal) and 0 <= value <= Decimal("1.7976931348623157e308"):
+            return value
+    return Decimal(0)
+
+
+def scan(log, size, offset, month, consume, include_partial=False):
+    """Process a fixed byte range and return its last complete line offset."""
+    log.seek(offset)
+    malformed = 0
+    while offset < size:
+        line = log.readline(min(size - offset, MAX_RECORD + 1))
+        if not line:
+            break
+        if len(line) > MAX_RECORD:
+            end = offset + len(line)
+            while not line.endswith(b"\n") and end < size:
+                line = log.readline(min(size - end, MAX_RECORD))
+                if not line:
+                    break
+                end += len(line)
+            if not line.endswith(b"\n"):
+                break
+            offset = end
+            malformed += 1
+            continue
+        complete = line.endswith(b"\n")
+        if not complete and not include_partial:
+            break
+        if line.strip():
+            try:
+                record = json.loads(line, parse_float=Decimal)
+                if not isinstance(record, dict):
+                    raise ValueError("Expected an object")
+            except (ValueError, ArithmeticError, RecursionError):
+                malformed += int(complete)
+            else:
+                try:
+                    record_month = utc_month(record.get("timestamp"))
+                except (ValueError, OverflowError):
+                    record_month = None
+                if record_month == month:
+                    consume(record, record_cost(record))
+        if not complete:
+            break
+        offset += len(line)
+    return offset, malformed
+
+
+def open_log(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    log = os.fdopen(fd, "rb")
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        log.close()
+        raise OSError("Usage log must be a regular file")
+    return log
+
+
+def identity(info):
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def prefix_digest(log, size):
+    log.seek(0)
+    digest = hashlib.sha256()
+    while size:
+        chunk = log.read(min(size, MAX_RECORD))
+        if not chunk:
+            raise OSError("Usage log shrank during scan")
+        digest.update(chunk)
+        size -= len(chunk)
+    return digest.hexdigest()
+
+
+def read_checkpoint(path, month, now, project):
+    if path is None:
+        return None
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as file:
+            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                return None
+            data = json.load(file)
+        mark, offset, cost, bad, count, started, cached_month, label, project_cost, digest = data
+        subtotal = Decimal(cost)
+        project_total = Decimal(project_cost)
+        if (label == project and cached_month == month and 0 <= now - started < 3600
+                and len(mark) == 5 and all(type(value) is int for value in mark)
+                and type(offset) is int and 0 <= offset <= mark[2]
+                and type(bad) is int and bad >= 0 and type(count) is int and count >= 0
+                and subtotal.is_finite() and 0 <= project_total <= subtotal
+                and isinstance(digest, str) and len(digest) == 64):
+            return mark, offset, subtotal, bad, count, started, project_total, digest
+    except (OSError, ValueError, TypeError, ArithmeticError, RecursionError):
+        pass
+    return None
+
+
+def write_json(path, data, durable=False):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as file:
+        try:
+            json.dump(data, file)
+            if durable:
+                file.flush()
+                os.fsync(file.fileno())
+            file.close()
+            os.replace(file.name, path)
+        finally:
+            Path(file.name).unlink(missing_ok=True)
+
+
+def guard(path, cache_dir, month, now, limit, project=None, project_limit=None):
+    checkpoint_path = None
+    try:
+        cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = cache_dir.lstat()
+        if stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700 and info.st_uid == os.geteuid():
+            checkpoint_path = cache_dir / "budget-spend"
+    except OSError:
+        pass
+    checkpoint = read_checkpoint(checkpoint_path, month, now, project)
+    for _ in range(3):
+        with open_log(path) as log:
+            before = identity(os.fstat(log.fileno()))
+            unchanged = checkpoint and checkpoint[0] == before
+            try:
+                append_only = (checkpoint and checkpoint[0][:2] == before[:2]
+                               and checkpoint[0][2] < before[2]
+                               and prefix_digest(log, checkpoint[0][2]) == checkpoint[-1])
+                if unchanged or append_only:
+                    _, offset, subtotal, bad, count, started, project_total, digest = checkpoint
+                else:
+                    offset, bad, count, started = 0, 0, 0, now
+                    subtotal = project_total = Decimal(0)
+
+                def add(record, cost):
+                    nonlocal subtotal, count, project_total
+                    subtotal += cost
+                    count += 1
+                    label = record.get("project")
+                    if project is not None and isinstance(label, str) and label[:160] == project:
+                        project_total += cost
+
+                if not unchanged:
+                    digest = prefix_digest(log, before[2])
+                    offset, malformed = scan(log, before[2], offset, month, add)
+                    bad += malformed
+
+                after = identity(path.stat())
+                stable = before == after
+                grew = (before[:2] == after[:2] and before[2] < after[2]
+                        and prefix_digest(log, before[2]) == digest)
+            except OSError:
+                checkpoint = None
+                continue
+
+        if stable or grew:
+            checkpoint = before, offset, subtotal, bad, count, started, project_total, digest
+            if stable or subtotal >= limit or (project is not None and project_total >= project_limit):
+                if checkpoint_path is not None:
+                    try:
+                        write_json(checkpoint_path, [before, offset, str(subtotal), bad, count,
+                                                     started, month, project, str(project_total), digest])
+                    except OSError:
+                        pass
+                break
+        else:
+            checkpoint = None
+    else:
+        return deny("Usage log changed during budget checks. Retry the tool call.")
+
+    result = {}
+    warnings = []
+    budgets = [("Logged spend", subtotal, limit)]
+    if project is not None:
+        budgets.append((f"Project {json.dumps(project)} spend", project_total, project_limit))
+        days, elapsed = month_days(month, datetime.fromtimestamp(now, timezone.utc).date())
+    for label, total, budget in budgets:
+        if total >= budget:
+            result = deny(f"{label} for {month} (UTC) is ${total:.3f}, reaching the ${budget} budget.")
+            break
+        if project is not None:
+            if total >= budget * Decimal("0.8"):
+                warnings.append(f"{label} reached 80% of its ${budget} budget (${total:.3f}).")
+            elif 0 < elapsed < days and total * days > budget * elapsed:
+                warnings.append(f"{label} is on pace to exceed its ${budget} budget "
+                                f"(${total * days / elapsed:.3f} projected).")
+    if bad and count:
+        warnings.append(f"Budget guard skipped {bad} malformed usage log line(s).")
+    if warnings:
+        result["systemMessage"] = " ".join(warnings)
+    return result
+
+
+def deny(reason):
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                   "permissionDecisionReason": reason}}
+
+
+def month_days(month, today):
+    first = date.fromisoformat(month + "-01")
+    days = calendar.monthrange(first.year, first.month)[1]
+    elapsed = today.day if today.strftime("%Y-%m") == month else days if today >= first else 0
+    return days, elapsed
+
+
+def report(path, month, today):
+    groups = {field: defaultdict(Decimal) for field in ("project", "branch", "model")}
+    total = Decimal(0)
+
+    def add(record, cost):
+        nonlocal total
+        total += cost
+        for field, amounts in groups.items():
+            label = record.get(field)
+            amounts[label[:160] if isinstance(label, str) and label else None] += cost
+
+    with open_log(path) as log:
+        _, bad = scan(log, os.fstat(log.fileno()).st_size, 0, month, add)
+    days, elapsed = month_days(month, today)
+    print(f"{month} UTC spend  ${total:.3f}")
+    if elapsed:
+        print(f"Daily average    ${total / elapsed:.3f}")
+        if elapsed < days:
+            print(f"Month-end pace   ${total * days / elapsed:.3f}")
+    for field, amounts in groups.items():
+        if amounts:
+            print(field.capitalize())
+            for label, cost in sorted(amounts.items(), key=lambda item: (-item[1], item[0] or "")):
+                print(f"  ${cost:.3f}  {json.dumps(label) if label is not None else '(untagged)'}")
+    if bad:
+        print(f"Skipped {bad} malformed usage log line(s).")
+
+
+def log_usage(path, state_dir, now, branch, payload):
+    """Append the session's cost delta since the last render as one JSONL record."""
+    data = json.loads(payload, parse_float=Decimal)
+    session = data.get("session_id")
+    costs = data.get("cost") or {}
+    cost = costs.get("total_cost_usd")
+    duration = costs.get("total_duration_ms")
+    if not isinstance(session, str) or not session or isinstance(cost, bool) \
+            or not isinstance(cost, (int, Decimal)) or not 0 <= cost <= 10**12:
+        return
+    if type(duration) is not int or duration < 0:
+        duration = None
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = state_dir.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        return
+    state = state_dir / ("logged-" + hashlib.sha256(session.encode()).hexdigest()[:32])
+    append = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(append).st_mode):
+            return
+        fcntl.flock(append, fcntl.LOCK_EX)
+        size = os.fstat(append).st_size
+        if size and os.pread(append, 1, size - 1) != b"\n":
+            return
+
+        cutoff = time.time() - 30 * 86400
+        with os.scandir(state_dir) as entries:
+            for entry in entries:
+                if (entry.name.startswith("logged-") and entry.is_file(follow_symlinks=False)
+                        and entry.stat(follow_symlinks=False).st_mtime < cutoff):
+                    os.unlink(entry.path)
+
+        previous = ["0", None]
+        try:
+            fd = os.open(state, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd) as file:
+                raw = file.read(4096)
+            # Older releases stored only the cumulative cost.
+            previous = json.loads(raw) if raw.startswith("[") else [raw.strip() or "0", None]
+        except FileNotFoundError:
+            pass
+        last, last_duration = Decimal(previous[0]), previous[1]
+        if last_duration is not None:
+            if duration is None or duration < last_duration or (duration == last_duration and cost < last):
+                return
+        delta = Decimal(cost) - (last if last <= cost else 0)
+        state_data = [str(cost), duration]
+        if not delta:
+            write_json(state, state_data)
+            return
+
+        workspace = data.get("workspace") or {}
+        record = {"timestamp": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "session_id": session}
+        for field, value in (("project", workspace.get("project_dir")),
+                             ("branch", branch or workspace.get("git_worktree")),
+                             ("model", (data.get("model") or {}).get("display_name"))):
+            if isinstance(value, str) and value:
+                record[field] = os.path.basename(value.rstrip("/")) if field == "project" else value[:160]
+        line = (json.dumps(record)[:-1] + f', "costUSD": {delta}}}\n').encode()
+        if len(line) > MAX_RECORD:
+            return
+        # Persist the baseline first so a killed renderer cannot count the same delta twice.
+        write_json(state, state_data, durable=True)
+        try:
+            if os.write(append, line) != len(line):
+                raise OSError("Short usage log write")
+        except OSError:
+            os.ftruncate(append, size)
+            write_json(state, previous, durable=True)
+            raise
+    finally:
+        os.close(append)
+
+
+def budget_limit(value):
+    if not re.fullmatch(r"(?:0|[1-9][0-9]{0,11})(?:[.][0-9]{1,3})?", value) or Decimal(value) <= 0:
+        raise ValueError("Expected a positive USD budget")
+    return Decimal(value)
+
+
+def main():
+    if sys.argv[1] == "log":
+        try:
+            log_usage(Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4]), sys.argv[5], sys.stdin.read())
+        except (OSError, ValueError, ArithmeticError, RecursionError, AttributeError, TypeError, IndexError):
+            pass
+        return 0
+    mode, filename, month, *args = sys.argv[1:]
+    path = Path(filename)
+    if mode == "--budget-guard":
+        try:
+            cache_dir, now, limit, *options = args
+            limit = budget_limit(limit)
+            project = project_limit = None
+            if options:
+                flag, assignment = options
+                project, separator, amount = assignment.rpartition("=")
+                if (flag != "--project" or not separator or not project.strip()
+                        or len(project) > 160 or not project.isprintable()):
+                    raise ValueError("Expected a project label")
+                project_limit = budget_limit(amount)
+        except ValueError:
+            print("Usage: --budget-guard POSITIVE_USD_LIMIT [--project NAME=POSITIVE_USD_LIMIT]",
+                  file=sys.stderr)
+            return 1
+    try:
+        if mode == "display":
+            total = Decimal(0)
+
+            def add(_record, cost):
+                nonlocal total
+                total += cost
+
+            with open_log(path) as log:
+                _, bad = scan(log, os.fstat(log.fileno()).st_size, 0, month, add, include_partial=True)
+            if bad:
+                return 1
+            print(f"{total:.3f}")
+        elif mode == "--budget-guard":
+            result = guard(path, Path(cache_dir), month, int(now), limit, project, project_limit)
+            if result:
+                print(json.dumps(result))
+        else:
+            report(path, month, datetime.fromtimestamp(int(args[0]), timezone.utc).date())
+    except (OSError, ValueError, OverflowError):
+        if mode == "--budget-guard":
+            return 0
+        if mode == "--report":
+            print("Cannot report spend. Check the usage log and YYYY-MM month.", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
