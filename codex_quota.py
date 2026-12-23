@@ -13,6 +13,7 @@ import urllib.request
 
 CACHE_FILE = os.path.expanduser("~/.claude/.codex_quota_cache.json")
 CACHE_TTL = 300
+MAX_CACHE_AGE = 3600
 RETRY_DELAY = 60
 AUTH_FILE = os.path.expanduser("~/.codex/auth.json")
 API_URL = "https://chatgpt.com/backend-api/codex/usage"
@@ -33,18 +34,36 @@ def read_credentials():
     return credentials
 
 
-def load_cache(account_id, path=None, ttl=CACHE_TTL):
+def load_cache(account_id, path=None, max_age=CACHE_TTL):
     try:
         with open(path or CACHE_FILE) as file:
             data = json.load(file)
         timestamp = data.get("_cached_at")
+        now = time.time()
         if (data.get("_account_id") == account_id
                 and type(timestamp) in (int, float)
-                and 0 <= time.time() - timestamp < ttl):
+                and 0 <= now - timestamp < max_age):
+            for key in ("primary", "secondary"):
+                if data.get(f"has_{key}") is not True:
+                    continue
+                reset = data.get(f"{key}_reset_at")
+                relative = data.get(f"{key}_reset_secs")
+                if valid_reset(reset, 999999999999999):
+                    if now >= reset:
+                        return None
+                elif valid_reset(relative, 999999999):
+                    if now >= int(timestamp) + relative:
+                        return None
+            if path is None and now - timestamp >= CACHE_TTL:
+                data["stale"] = True
             return data
     except (AttributeError, OSError, ValueError, OverflowError):
         pass
     return None
+
+
+def valid_reset(value, maximum):
+    return type(value) in (int, float) and 0 < value <= maximum and int(value) == value
 
 
 def write_cache(path, data):
@@ -74,7 +93,7 @@ def fetch_quota(credentials=None):
         "ChatGPT-Account-Id": account_id,
         "OAI-Product-Sku": "codex",
         "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+        "User-Agent": "agent-statusline/1",
         "Accept": "application/json",
     }
     req = urllib.request.Request(API_URL, headers=headers)
@@ -82,9 +101,13 @@ def fetch_quota(credentials=None):
         raw = json.loads(response.read(1024 * 1024))
 
     sampled_at = time.time()
-    rl = raw.get("rate_limit", {})
+    rl = raw.get("rate_limit") if isinstance(raw, dict) else None
+    if not isinstance(rl, dict):
+        raise ValueError("Codex quota response has no valid windows")
     pw = available_window(rl.get("primary_window"))
     sw = available_window(rl.get("secondary_window"))
+    if not (pw or sw):
+        raise ValueError("Codex quota response has no valid windows")
 
     result = {
         "_cached_at": sampled_at,
@@ -118,30 +141,35 @@ def refresh(credentials):
 def quota(background):
     credentials = read_credentials()
     account_id = credentials[1]
-    cached = load_cache(account_id)
-    if cached is not None:
+    max_age = MAX_CACHE_AGE if background else CACHE_TTL
+    cached = load_cache(account_id, max_age=max_age)
+    if cached is not None and not cached.get("stale"):
         return cached
 
     with open(CACHE_FILE + ".lock", "a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return None
-        cached = load_cache(account_id)
-        if cached is not None:
+            return cached
+        cached = load_cache(account_id, max_age=max_age)
+        if cached is not None and not cached.get("stale"):
             return cached
         if load_cache(account_id, CACHE_FILE + ".retry", RETRY_DELAY) is not None:
-            return None
+            return cached
         if not background:
             return refresh(credentials)
         # The worker inherits the lock and releases it on exit.
         fd = lock.fileno()
-        subprocess.Popen(
-            [sys.executable, "-I", os.path.abspath(__file__), "--refresh-worker"],
-            pass_fds=(fd,), start_new_session=True,
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-    return None
+        try:
+            subprocess.Popen(
+                [sys.executable, "-I", os.path.abspath(__file__), "--refresh-worker"],
+                pass_fds=(fd,), start_new_session=True,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            if cached is None:
+                raise
+    return cached
 
 
 def main(background=False):

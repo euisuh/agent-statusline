@@ -172,6 +172,53 @@ class CodexQuotaTests(unittest.TestCase):
         worker.assert_not_called()
         self.urlopen.assert_called_once()
 
+    def test_stale_sample_prints_during_refresh_and_backoff(self):
+        sample = {
+            "_account_id": "a", "_cached_at": 600,
+            "has_primary": True, "primary_pct": 37, "primary_reset_at": 1500,
+        }
+        self.cache_file.write_text(json.dumps(sample))
+        with (patch.object(codex_quota.time, "time", return_value=1000),
+              patch.object(codex_quota.subprocess, "Popen") as worker,
+              patch("sys.stdout", new_callable=io.StringIO) as output):
+            codex_quota.main(background=True)
+            worker.assert_called_once()
+            printed = json.loads(output.getvalue())
+            self.assertEqual(printed["primary_pct"], 37)
+            self.assertIs(printed["stale"], True)
+            self.assertNotIn("_account_id", printed)
+
+            self.response.read.return_value = b"{}"
+            with self.assertRaisesRegex(ValueError, "no valid windows"):
+                codex_quota.refresh(("t", "a"))
+            self.assertEqual(json.loads(self.cache_file.read_text()), sample)
+            self.assertIs(codex_quota.quota(background=True)["stale"], True)
+            worker.assert_called_once()
+
+    def test_absolute_and_relative_reset_boundaries(self):
+        for fields in ({"primary_reset_at": 1100, "primary_reset_secs": 900},
+                       {"primary_reset_secs": 100}):
+            self.cache_file.write_text(json.dumps({
+                "_account_id": "a", "_cached_at": 1000.5,
+                "has_primary": True, "primary_pct": 100,
+                "has_secondary": True, "secondary_pct": 20, "secondary_reset_at": 1400,
+                **fields,
+            }))
+            for timestamp, available in ((1099.99, True), (1100, False), (1101, False)):
+                with (self.subTest(fields=fields, timestamp=timestamp),
+                      patch.object(codex_quota.time, "time", return_value=timestamp)):
+                    for max_age in (codex_quota.CACHE_TTL, codex_quota.MAX_CACHE_AGE):
+                        sample = codex_quota.load_cache("a", max_age=max_age)
+                        self.assertEqual(sample is not None, available)
+
+    def test_stale_age_limit(self):
+        self.cache_file.write_text(json.dumps({
+            "_account_id": "a", "_cached_at": 1000,
+            "has_primary": True, "primary_pct": 37,
+        }))
+        with patch.object(codex_quota.time, "time", return_value=4600):
+            self.assertIsNone(codex_quota.load_cache("a", max_age=codex_quota.MAX_CACHE_AGE))
+
     def test_background_refresh_hands_off_lock_and_detaches_io(self):
         import fcntl
         import os

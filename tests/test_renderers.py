@@ -43,9 +43,9 @@ class TerminalFixture:
 
     def set_time(self, timestamp):
         self.clock.write_text(
-            '#!/bin/sh\ncase "$1" in\n'
-            f'+%s) echo {timestamp} ;;\n+%Y-%m) echo {MONTH} ;;\n+%b) echo May ;;\n'
-            '*) exit 1 ;;\nesac\n'
+            '#!/bin/sh\ncase "$*" in\n'
+            f'+%s) echo {timestamp} ;;\n"-u +%Y-%m") echo {MONTH} ;;\n"-u +%b") echo May ;;\n'
+            '+%Y-%m) echo 2033-04 ;;\n+%b) echo Apr ;;\n*) exit 1 ;;\nesac\n'
         )
         self.clock.chmod(0o755)
 
@@ -58,7 +58,7 @@ class TerminalFixture:
             f"def render_cached():\n    print({payload!r})\n"
         )
 
-    def render(self, renderer, payload, columns=80, trusted=None, **env_overrides):
+    def render(self, renderer, payload, columns=80, trusted=None, color=False, **env_overrides):
         env = dict(GIT_ENV, HOME=str(self.home), COLUMNS=str(columns),
                    PATH=f'{self.home}{os.pathsep}{os.environ["PATH"]}',
                    LC_ALL="C", XDG_CACHE_HOME=str(self.home / ".cache"),
@@ -74,7 +74,7 @@ class TerminalFixture:
         output = SGR.sub("", result.stdout)
         if any(unicodedata.category(char) == "Cc" and char != "\n" for char in output):
             raise AssertionError(f"Unexpected terminal control in {output!r}")
-        return output.splitlines()
+        return (result.stdout if color else output).splitlines()
 
 
 class RendererTests(unittest.TestCase):
@@ -82,6 +82,63 @@ class RendererTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.terminal = TerminalFixture(directory.name)
+
+    def test_installed_wrappers_and_theme_override(self):
+        home = self.terminal.home
+        shutil.copyfile(ROOT / "statusline-render.sh", home / "statusline-render.sh")
+        (self.terminal.claude / ".ponytail-active").write_text("full\n")
+        for renderer in RENDERERS:
+            installed = home / "statusline.sh"
+            shutil.copyfile(renderer, installed)
+            with self.subTest(renderer=renderer.name):
+                lines = self.terminal.render(Path(installed.name), {"cost": {"total_duration_ms": 64000}})
+                self.assertIn("[PONYTAIL]", lines[0])
+                self.assertIn("1m04s", lines[0])
+                self.assertIn("---%", lines[2])
+                self.assertEqual("✦" in lines[0], "unicode" in renderer.name)
+                self.assertIn("✦", self.terminal.render(installed, {}, STATUSLINE_THEME="unicode")[0])
+
+    def test_doctor_checks_install_without_running_helper(self):
+        home = self.terminal.home
+        helper = self.terminal.claude / "codex_quota.py"
+        helper.write_text("raise RuntimeError('do not execute this helper')\n")
+        env = dict(GIT_ENV, HOME=str(home), XDG_CACHE_HOME=str(home / "cache"),
+                   STATUSLINE_TRUSTED_WORKSPACE="")
+        args = ["bash", str(RENDERERS[0]), "--doctor"]
+        result = subprocess.run(args, env=env, capture_output=True, text=True, check=True, timeout=5)
+        self.assertIn("jq-", result.stdout)
+        self.assertIn("Git: off", result.stdout)
+        self.assertIn("syntax valid (offline)", result.stdout)
+        self.assertFalse((home / "cache").exists())
+
+        helper.write_text("def broken(\n")
+        cache = home / "cache/agent-statusline"
+        cache.mkdir(parents=True)
+        cache.chmod(0o755)
+        result = subprocess.run(args, env=dict(env, STATUSLINE_TRUSTED_WORKSPACE="relative"),
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("not a physical worktree root", result.stdout)
+        self.assertIn("Spend cache: bypassed", result.stdout)
+        self.assertIn("helper unreadable", result.stdout)
+
+    def test_stale_codex_sample_is_marked(self):
+        self.terminal.install_quota({
+            "stale": True, "has_primary": True, "primary_pct": 37,
+            "primary_reset_at": NOW + 180,
+        })
+        for renderer in RENDERERS:
+            quota = self.terminal.render(renderer, {})[-1]
+            self.assertIn("(stale)", quota)
+            self.assertRegex(quota, r"37%.*3m$")
+            colored = self.terminal.render(renderer, {}, color=True)[-1]
+            self.assertIn("\x1b[2m(stale)\x1b[0m", colored)
+
+    def test_exponent_cost_uses_red_threshold(self):
+        for renderer, red in zip(RENDERERS, ("\x1b[91m", "\x1b[38;5;196m")):
+            with self.subTest(renderer=renderer.name):
+                header = self.terminal.render(renderer, '{"cost":{"total_cost_usd":5E+1}}', color=True)[0]
+                self.assertIn(f"{red}$50.000" if "ascii" in renderer.name else f"{red}💰 $50.000", header)
 
     def test_workspace_framing_and_ansi_safety(self):
         workspace = self.terminal.home / "proj\\c\n\x1b[31m\x85\n"
@@ -150,6 +207,21 @@ class RendererTests(unittest.TestCase):
                 lines = self.terminal.render(renderer, {})
                 self.assertNotIn("May", "\n".join(lines))
                 self.assertFalse((self.terminal.home / ".cache/agent-statusline/monthly-spend").exists())
+
+    def test_utc_month_and_unterminated_usage_record(self):
+        record = f'{{"timestamp":"{MONTH}-01T00:30:00Z","costUSD":2}}'
+        for renderer in RENDERERS:
+            for tail, total in (('{broken', "$2.000"), (record, "$4.000"), ('{broken\n', None)):
+                with self.subTest(renderer=renderer.name, tail=tail):
+                    self.terminal.write_usage(f"{record}\n{tail}")
+                    cache = self.terminal.home / f"{renderer.stem}-{total}"
+                    usage = self.terminal.render(renderer, {}, XDG_CACHE_HOME=str(cache),
+                                                 TZ="America/Los_Angeles")[2]
+                    if total is None:
+                        self.assertNotIn("May", usage)
+                    else:
+                        self.assertIn("May", usage)
+                        self.assertIn(total, usage)
 
     def test_relative_cache_root_and_concurrent_writers(self):
         home = self.terminal.home
@@ -230,8 +302,7 @@ class RendererTests(unittest.TestCase):
                 first, second = re.split(r" [|│] ", limits)
                 self.assertRegex(first, r"5h .*37%$")
                 self.assertRegex(second, r"7d .*14%.*2m$")
-                if renderer.name.startswith("statusline.ascii"):
-                    self.assertIn("#keep-me", workspace)
+                self.assertIn("#keep-me", workspace)
 
     def test_git_status_failure_is_unknown(self):
         (self.terminal.home / ".git").mkdir()
@@ -282,9 +353,11 @@ class RendererTests(unittest.TestCase):
         for renderer in RENDERERS:
             with self.subTest(renderer=renderer.name):
                 for trusted in (None, home / "other"):
-                    self.assertNotIn("fixture", self.terminal.render(renderer, payload, trusted=trusted)[1])
+                    line = self.terminal.render(renderer, payload, trusted=trusted)[1]
+                    self.assertNotIn("fixture", line)
+                    self.assertIn("(git off)", line)
                     self.assertFalse(calls.exists())
-                self.assertIn("fixture", self.terminal.render(renderer, payload, trusted=home)[1])
+                self.assertIn("fixture", self.terminal.render(renderer, payload, trusted=f"{home}/other:{home}")[1])
                 args = calls.read_text().splitlines()
                 self.assertIn("core.fsmonitor=false", args)
                 self.assertIn("--untracked-files=normal", args)
@@ -435,8 +508,11 @@ def benchmark(samples, max_ms, large_worktree=False, large_usage_log=False):
                 cache = cache_root / "agent-statusline/monthly-spend"
                 if not cache.is_file():
                     raise AssertionError("Expected the cold render to populate the spend cache")
-                print(f"{renderer.name} (100,000 usage records): cold {durations[0]:.1f} ms")
-                durations = durations[1:]
+                cold = durations.pop(0)
+                print(f"{renderer.name} (100,000 usage records): cold {cold:.1f} ms")
+                if max_ms is not None and cold > max_ms:
+                    print(f"{renderer.name} cold render exceeded the {max_ms:g} ms budget", file=sys.stderr)
+                    exceeded = True
             slowest = max(durations)
             scenario = ("50,000 untracked files" if large_worktree
                         else "cached spend" if large_usage_log else "empty input")
