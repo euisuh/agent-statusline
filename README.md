@@ -118,7 +118,9 @@ STATUSLINE_TRUSTED_WORKSPACE=/absolute/path/to/trusted/repo claude
 
 List multiple physical roots with a colon between them. Use paths without colons.
 A worktree root outside the list shows `git off`. Both themes inspect Git only
-when the workspace resolves to a listed root.
+when the workspace resolves to a listed root. From a subdirectory of the
+project, the statusline keeps the current folder name and checks the project
+root for Git status.
 This requires Git 2.36 or newer and a `timeout` or `gtimeout` command with
 fractional seconds and `-k` support. Git runs with filesystem monitors disabled.
 An untracked directory counts as one entry. If Git fails, exceeds 250 ms, or
@@ -196,9 +198,10 @@ final line without a newline is treated as an append in progress. Other
 malformed records hide monthly spend on the next scan. Dollar amounts use a
 decimal point regardless of locale.
 
-Both variants share a monthly spend cache. Entries are reused for 60 seconds,
-and beyond that for as long as `usage.jsonl` keeps the same size and
-modification time, so large logs are not rescanned every refresh. An absolute
+Both variants share a monthly spend cache. After the first 60 seconds, the
+renderer checks the log's device, inode, size, and modification and change
+timestamps, using subsecond precision where available. It rescans the log at
+least hourly while rendering. An absolute
 `XDG_CACHE_HOME` sets its base directory, with `~/.cache` as the fallback.
 The renderers compute spend directly if the `agent-statusline` cache
 directory is unavailable, is a symlink, or lacks owner-only permissions.
@@ -206,11 +209,42 @@ directory is unavailable, is a symlink, or lacks owner-only permissions.
 Quota rows (Claude 5h/7d and Codex windows with a known length) append
 `cap ~38m` when the pace since the window opened would reach 100% before the
 reset. It needs at least 10% usage and 10% of the window elapsed, and is a
-linear projection, not a guarantee.
+linear projection. Quota rows use 80 columns by default or the exported
+`COLUMNS` value. Usage stays visible first, followed by monthly spend, reset
+timers, and forecasts as space permits.
 
 Both themes render placeholder quota rows when Claude has not provided
 rate-limit data yet. After the next refresh, those placeholders are replaced
 when Claude includes the data.
+
+### Monthly budget guard
+
+Merge this example into Claude Code settings to deny matching tool
+calls once logged monthly spend reaches $50. Adjust the dollar limit and
+matcher for your workflow. [Claude Code hook settings](https://code.claude.com/docs/en/hooks)
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash ~/.claude/statusline-render.sh --budget-guard 50"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+The guard uses the same monthly total as the statusline and rechecks changed
+logs immediately. A missing or unreadable log leaves the tool decision to
+Claude Code. This guard applies to matching tool calls and depends on how
+promptly your usage logger records cost.
 
 ## Codex Quota (LINE4)
 
@@ -244,8 +278,9 @@ with this shape:
 The helper queries the unofficial `https://chatgpt.com/backend-api/codex/usage`
 endpoint and rejects redirects. A sample is fresh for five minutes and expires
 at the earliest known reset. A background worker has up to ten seconds to
-refresh it. Failed attempts back off for one minute from the start of the
-attempt. While refreshing or backing off, a sample under one hour old stays
+refresh it. HTTP 401 or 403 shows `(codex login needed)` and delays refresh
+for 15 minutes from the failed attempt. Other failures back off for one
+minute. During ordinary refresh or backoff, a sample under one hour old stays
 visible with a dim `(stale)` marker until its earliest known reset. Countdown
 text updates on each render. Cache entries are matched to the signed-in account.
 

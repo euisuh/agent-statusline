@@ -71,29 +71,121 @@ with open(path, "rb") as helper:
   exit "$status"
 fi
 
-input=$(cat)
 NOW_EPOCH=$(date +%s)
 [[ "$NOW_EPOCH" =~ ^(0|[1-9][0-9]{0,14})$ ]] || NOW_EPOCH=0
+
+# ── Monthly spend from ~/.claude/usage.jsonl ─────────────
+sum_monthly_spend() {
+  local total last_byte complete_lines=-1
+  last_byte=$(tail -c 1 "$USAGE_FILE" | od -An -tu1) || return 1
+  if [[ -n "$last_byte" && ! "$last_byte" =~ ^[[:space:]]*10$ ]]; then
+    complete_lines=$(wc -l < "$USAGE_FILE") || return 1
+  fi
+  total=$(jq -nRe --arg month "$THIS_MONTH" --argjson complete "$((complete_lines))" '
+    def valid_cost: type == "number" and isfinite and (isnan | not) and . >= 0;
+    def parse($line; $partial):
+      try ($line | fromjson) catch
+        (if $partial or ($line | test("^\\s*$")) then {} else error(.) end);
+    def records:
+      if $complete < 0 then inputs | parse(.; false)
+      else foreach inputs as $line (0; . + 1; parse($line; . == $complete + 1))
+      end;
+    reduce records as $record (0;
+      if ($record | type) != "object" then error("Expected a usage record")
+        elif ($record.timestamp | type == "string" and startswith($month)) then
+          . + ($record | if .costUSD | valid_cost then .costUSD
+                         elif .cost_usd | valid_cost then .cost_usd else 0 end)
+        else . end)
+    | select(valid_cost)
+  ' "$USAGE_FILE" 2>/dev/null) || return 1
+  LC_ALL=C awk -v cost="$total" 'BEGIN { printf "%.3f", cost }'
+}
+
+usage_identity() {
+  stat -c '%d:%i:%s:%y:%z' "$USAGE_FILE" 2>/dev/null ||
+    stat -f '%d:%i:%z:%.9Fm:%.9Fc' "$USAGE_FILE" 2>/dev/null
+}
+
+monthly_spend() (
+  local mode total temp version stamp month cost ident current
+  current=$(usage_identity)
+  if [[ "$cache_dir" != /* ]] ||
+     ! (umask 077; mkdir -p -- "$cache_dir") ||
+     [[ -L "$cache_dir" ]] ||
+     ! cd -P -- "$cache_dir"; then
+    sum_monthly_spend
+    return
+  fi
+
+  # Check the directory after cd and keep cache operations relative to it.
+  mode=$(cache_mode .)
+  if [[ "$mode" != "700:$EUID" ]]; then
+    sum_monthly_spend
+    return
+  fi
+
+  if [[ -f monthly-spend && ! -L monthly-spend ]] &&
+     IFS='|' read -r version stamp month cost ident < monthly-spend &&
+     [[ "$version" = 4 && "$month" = "$THIS_MONTH" &&
+        "$stamp" =~ ^(0|[1-9][0-9]{0,14})$ && "$cost" =~ ^[0-9]+[.][0-9]{3}$ ]] &&
+     (( stamp <= NOW_EPOCH )) &&
+     { { [[ "${1:-}" != strict ]] && (( NOW_EPOCH - stamp < 60 )); } ||
+       { (( NOW_EPOCH - stamp < 3600 )) && [[ -n "$current" && "$ident" = "$current" ]]; }; }; then
+    printf '%s' "$cost"
+    return
+  fi
+
+  total=$(sum_monthly_spend) || return 1
+  if [[ -z "$current" || "$current" != "$(usage_identity)" ]]; then
+    [[ "${1:-}" != strict ]] && printf '%s' "$total"
+    return
+  fi
+  if [[ ! -e monthly-spend || -f monthly-spend ]] && [[ ! -L monthly-spend ]] &&
+     temp=$(mktemp ./monthly-spend.XXXXXXXX); then
+    if ! printf '4|%s|%s|%s|%s\n' "$NOW_EPOCH" "$THIS_MONTH" "$total" "$current" > "$temp" ||
+       ! mv -f -- "$temp" monthly-spend; then
+      rm -f -- "$temp"
+    fi
+  fi
+  printf '%s' "$total"
+)
+
+USAGE_FILE="$HOME/.claude/usage.jsonl"
+
+if [[ "${1:-}" = --budget-guard ]]; then
+  if [[ $# != 2 || ! "$2" =~ ^(0|[1-9][0-9]{0,11})([.][0-9]{1,3})?$ ]] ||
+     ! jq -en --argjson limit "$2" '$limit > 0' >/dev/null; then
+    echo 'Usage: --budget-guard POSITIVE_USD_LIMIT' >&2
+    exit 1
+  fi
+  [[ -f "$USAGE_FILE" ]] || exit 0
+  THIS_MONTH=$(date -u +%Y-%m)
+  total=$(monthly_spend strict 2>/dev/null) || exit 0
+  [[ "$total" =~ ^[0-9]+[.][0-9]{3}$ ]] || exit 0
+  jq -cn --argjson limit "$2" --arg total "$total" --arg month "$THIS_MONTH" '
+    select(($total | tonumber) >= $limit)
+    | {hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: "deny",
+        permissionDecisionReason: ("Logged spend for " + $month + " (UTC) is $" + $total +
+                                   ", reaching the $" + ($limit | tostring) + " budget.")
+      }}'
+  exit $?
+fi
+
+input=$(cat)
 
 display_text() {
   printf '%s' "$1" | jq -Rsj 'gsub("[\\p{Cc}\u2028-\u202e\u2066-\u2069]"; "?")'
 }
 
-# ── Caveman State ────────────────────────────────────────
-CAVEMAN_FLAG="$HOME/.claude/.caveman-active"
-CAVEMAN_MODE=""
-if [ -f "$CAVEMAN_FLAG" ]; then
-  CAVEMAN_MODE=$(tr -d '[:space:]' < "$CAVEMAN_FLAG" 2>/dev/null | tr '[:lower:]' '[:upper:]')
-  CAVEMAN_MODE=$(display_text "$CAVEMAN_MODE")
-fi
+read_flag() {
+  [ -f "$1" ] || return 0
+  display_text "$(head -n1 "$1" 2>/dev/null | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')"
+}
 
-# ── Ponytail State ───────────────────────────────────────
-PONYTAIL_FLAG="$HOME/.claude/.ponytail-active"
-PONYTAIL_MODE=""
-if [ -f "$PONYTAIL_FLAG" ]; then
-  PONYTAIL_MODE=$(head -n1 "$PONYTAIL_FLAG" 2>/dev/null | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')
-  PONYTAIL_MODE=$(display_text "$PONYTAIL_MODE")
-fi
+CAVEMAN_MODE=$(read_flag "$HOME/.claude/.caveman-active")
+PONYTAIL_MODE=$(read_flag "$HOME/.claude/.ponytail-active")
 
 # Theme colors and glyphs.
 RESET=$'\033[0m'
@@ -197,7 +289,7 @@ else
 fi
 
 if [ "$CTX_SIZE" -ge 1000000 ]; then
-  CTX_SIZE_FMT="1M"
+  CTX_SIZE_FMT="$(( CTX_SIZE / 1000000 ))M"
 elif [ "$CTX_SIZE" -ge 1000 ]; then
   CTX_SIZE_FMT="$(( CTX_SIZE / 1000 ))k"
 else
@@ -217,7 +309,7 @@ i=0
 while [ "$i" -lt "$EMPTY" ]; do BAR_EMPTY+="$CONTEXT_EMPTY"; i=$(( i + 1 )); done
 
 if [ -n "$BAR_TIP" ] && [ "$CTX_PCT" -ge 98 ]; then
-  BAR_FILLED="${BAR_FILLED%?}$BAR_TIP"
+  BAR_FILLED="${BAR_FILLED%"$CONTEXT_FILL"}$BAR_TIP"
 fi
 
 if [ "$CTX_PCT" -lt 25 ]; then
@@ -242,7 +334,10 @@ else
 fi
 
 # ── Git Info ─────────────────────────────────────────────
-GIT_WORKSPACE="${CWD:-$PROJECT_DIR}"
+GIT_WORKSPACE="$PROJECT_DIR"
+if [ -n "$CWD" ] && [ -e "$CWD/.git" ]; then
+  GIT_WORKSPACE="$CWD"
+fi
 GIT_BRANCH=""
 GIT_STAGED=0
 GIT_UNSTAGED=0
@@ -387,7 +482,35 @@ fi
 [ -n "$SESSION_NAME" ] && LINE2+="${SEP}${GRAY}#${SESSION_NAME}${RESET}"
 
 # ── Line 3: Usage / Rate Limits ──────────────────────────
-LINE3=""
+quota_columns=${COLUMNS:-80}
+[[ "$quota_columns" =~ ^[1-9][0-9]{0,5}$ ]] || quota_columns=80
+
+# Quota rows use fixed glyphs, with three double-cell icons in the Unicode theme.
+quota_fits() {
+  local LC_ALL=C visible="$1" sgr=$'\033''\[[0-9;]*m'
+  while [[ "$visible" =~ $sgr ]]; do
+    visible=${visible/"${BASH_REMATCH[0]}"/}
+  done
+  visible=${visible//✨/xx}
+  visible=${visible//🧠/xx}
+  visible=${visible//💳/xx}
+  visible=${visible//│/x}
+  visible=${visible//▪/x}
+  visible=${visible//·/x}
+  visible=${visible//▶/x}
+  (( ${#visible} <= quota_columns ))
+}
+
+quota_row() {
+  local prefix="$1" left="$2" right="$3" spend=""
+  [[ -z "$right" ]] || right="$SEP$right"
+  if [[ -n "$6" ]] && quota_fits "$prefix$left$right$6"; then spend="$6"; fi
+  if [[ -n "$4" ]] && quota_fits "$prefix$left$4$right$spend"; then left+="$4"; fi
+  if [[ -n "$5" ]] && quota_fits "$prefix$left$right$5$spend"; then right+="$5"; fi
+  if [[ -n "$7" && "$left" = *"$4" ]] && quota_fits "$prefix$left$7$right$spend"; then left+="$7"; fi
+  if [[ -n "$8" && "$right" = *"$5" ]] && quota_fits "$prefix$left$right$8$spend"; then right+="$8"; fi
+  printf '%s' "$prefix$left$right$spend"
+}
 
 fmt_reset() {
   local reset_at="$1"
@@ -426,7 +549,7 @@ rl_bar() {
   i=0
   while [ "$i" -lt "$empty" ]; do bar+="$QUOTA_EMPTY"; i=$(( i + 1 )); done
   if [ -n "$BAR_TIP" ] && [ "$pct_int" -ge 98 ]; then
-    bar="${bar%?}$BAR_TIP"
+    bar="${bar%"$QUOTA_FILL"}$BAR_TIP"
   fi
   echo "$bar"
 }
@@ -475,97 +598,42 @@ fmt_pct() {
   printf "%3d%%" "$1"
 }
 
-if [ -n "$RL5H_PCT" ]; then
-  RL5H_COLOR=$(rl_color_timed "$RL5H_PCT" "$RL5H_RESET" 18000)
-  RL5H_BAR=$(rl_bar "$RL5H_PCT")
-  RL5H_RESET_FMT=""
-  [ -n "$RL5H_RESET" ] && RL5H_RESET_FMT=" ${GRAY}${RESET_LABEL}${RESET} ${CYAN}$(fmt_reset "$RL5H_RESET")${RESET}$(fmt_cap "$RL5H_PCT" "$RL5H_RESET" 18000)"
-  LINE3+="${GRAY}5h ${RESET}${RL5H_COLOR}${BAR_OPEN}${RL5H_BAR}${BAR_CLOSE} $(fmt_pct "$RL5H_PCT")${RESET}${RL5H_RESET_FMT}"
-fi
-
-if [ -n "$RL7D_PCT" ]; then
-  RL7D_COLOR=$(rl_color_timed "$RL7D_PCT" "$RL7D_RESET" 604800)
-  RL7D_BAR=$(rl_bar "$RL7D_PCT")
-  RL7D_RESET_FMT=""
-  [ -n "$RL7D_RESET" ] && RL7D_RESET_FMT=" ${GRAY}${RESET_LABEL}${RESET} ${CYAN}$(fmt_reset "$RL7D_RESET")${RESET}$(fmt_cap "$RL7D_PCT" "$RL7D_RESET" 604800)"
-  [ -n "$LINE3" ] && LINE3+="$SEP"
-  LINE3+="${GRAY}7d ${RESET}${RL7D_COLOR}${BAR_OPEN}${RL7D_BAR}${BAR_CLOSE} $(fmt_pct "$RL7D_PCT")${RESET}${RL7D_RESET_FMT}"
-fi
-
-if [ -z "$LINE3" ]; then
-  LINE3+="${GRAY}5h ${RESET}${GRAY}${BAR_OPEN}$(rl_bar 0)${BAR_CLOSE} ---%${RESET} ${GRAY}${RESET_LABEL}${RESET} ${CYAN}    --${RESET}"
-  LINE3+="$SEP"
-  LINE3+="${GRAY}7d ${RESET}${GRAY}${BAR_OPEN}$(rl_bar 0)${BAR_CLOSE} ---%${RESET} ${GRAY}${RESET_LABEL}${RESET} ${CYAN}    --${RESET}"
-fi
-
-# ── Monthly spend from ~/.claude/usage.jsonl ─────────────
-sum_monthly_spend() {
-  local total last_byte complete_lines=-1
-  last_byte=$(tail -c 1 "$USAGE_FILE" | od -An -tu1) || return 1
-  if [[ -n "$last_byte" && ! "$last_byte" =~ ^[[:space:]]*10$ ]]; then
-    complete_lines=$(wc -l < "$USAGE_FILE") || return 1
-  fi
-  total=$(jq -nRe --arg month "$THIS_MONTH" --argjson complete "$((complete_lines))" '
-    def valid_cost: type == "number" and isfinite and (isnan | not) and . >= 0;
-    def parse($line; $partial):
-      try ($line | fromjson) catch
-        (if $partial or ($line | test("^\\s*$")) then {} else error(.) end);
-    def records:
-      if $complete < 0 then inputs | parse(.; false)
-      else foreach inputs as $line (0; . + 1; parse($line; . == $complete + 1))
-      end;
-    reduce records as $record (0;
-      if ($record | type) != "object" then error("Expected a usage record")
-        elif ($record.timestamp | type == "string" and startswith($month)) then
-          . + ($record | if .costUSD | valid_cost then .costUSD
-                         elif .cost_usd | valid_cost then .cost_usd else 0 end)
-        else . end)
-    | select(valid_cost)
-  ' "$USAGE_FILE" 2>/dev/null) || return 1
-  LC_ALL=C awk -v cost="$total" 'BEGIN { printf "%.3f", cost }'
+quota_window() {
+  local label="$1" percent="$2" color bar
+  color=$(rl_color_timed "$percent" "$3" "$4")
+  bar=$(rl_bar "$percent")
+  printf '%s' "${GRAY}${label} ${RESET}${color}${BAR_OPEN}${bar}${BAR_CLOSE} $(fmt_pct "$percent")${RESET}"
 }
 
-monthly_spend() (
-  local mode total temp version stamp month cost ident current
-  current=$(stat -c '%s:%Y' "$USAGE_FILE" 2>/dev/null || stat -f '%z:%m' "$USAGE_FILE" 2>/dev/null)
-  if [[ "$cache_dir" != /* ]] ||
-     ! (umask 077; mkdir -p -- "$cache_dir") ||
-     [[ -L "$cache_dir" ]] ||
-     ! cd -P -- "$cache_dir"; then
-    sum_monthly_spend
-    return
-  fi
+quota_reset() {
+  printf '%s' " ${GRAY}${RESET_LABEL}${RESET} ${CYAN}$(fmt_reset "$1")${RESET}"
+}
 
-  # Check the directory after cd and keep cache operations relative to it.
-  mode=$(cache_mode .)
-  if [[ "$mode" != "700:$EUID" ]]; then
-    sum_monthly_spend
-    return
+claude_windows=() claude_resets=() claude_caps=()
+for window in 18000 604800; do
+  if [[ "$window" = 18000 ]]; then
+    label=5h pct="$RL5H_PCT" reset_at="$RL5H_RESET"
+  else
+    label=7d pct="$RL7D_PCT" reset_at="$RL7D_RESET"
   fi
-
-  if [[ -f monthly-spend && ! -L monthly-spend ]] &&
-     IFS='|' read -r version stamp month cost ident < monthly-spend &&
-     [[ "$version" = 3 && "$month" = "$THIS_MONTH" &&
-        "$stamp" =~ ^(0|[1-9][0-9]{0,14})$ && "$cost" =~ ^[0-9]+[.][0-9]{3}$ ]] &&
-     (( stamp <= NOW_EPOCH )) &&
-     # Unchanged file (size+mtime) keeps the total; otherwise recompute after 60s.
-     { (( NOW_EPOCH - stamp < 60 )) || [[ -n "$current" && "$ident" = "$current" ]]; }; then
-    printf '%s' "$cost"
-    return
+  [[ -n "$pct" ]] || continue
+  claude_windows+=("$(quota_window "$label" "$pct" "$reset_at" "$window")")
+  if [[ -n "$reset_at" ]]; then
+    claude_resets+=("$(quota_reset "$reset_at")")
+    claude_caps+=("$(fmt_cap "$pct" "$reset_at" "$window")")
+  else
+    claude_resets+=("") claude_caps+=("")
   fi
+done
 
-  total=$(sum_monthly_spend) || return 1
-  if [[ ! -e monthly-spend || -f monthly-spend ]] && [[ ! -L monthly-spend ]] &&
-     temp=$(mktemp ./monthly-spend.XXXXXXXX); then
-    if ! printf '3|%s|%s|%s|%s\n' "$NOW_EPOCH" "$THIS_MONTH" "$total" "$current" > "$temp" ||
-       ! mv -f -- "$temp" monthly-spend; then
-      rm -f -- "$temp"
-    fi
-  fi
-  printf '%s' "$total"
-)
+if [[ ${#claude_windows[@]} = 0 ]]; then
+  placeholder="${RESET}${GRAY}${BAR_OPEN}$(rl_bar 0)${BAR_CLOSE} ---%${RESET}"
+  claude_windows=("${GRAY}5h $placeholder" "${GRAY}7d $placeholder")
+  reset_placeholder=" ${GRAY}${RESET_LABEL}${RESET} ${CYAN}    --${RESET}"
+  claude_resets=("$reset_placeholder" "$reset_placeholder")
+fi
 
-USAGE_FILE="$HOME/.claude/usage.jsonl"
+MONTHLY_FIELD=""
 if [ -f "$USAGE_FILE" ]; then
   THIS_MONTH=$(date -u +%Y-%m)
   MONTHLY_COST=$(monthly_spend 2>/dev/null)
@@ -574,12 +642,12 @@ if [ -f "$USAGE_FILE" ]; then
     if   [[ ${#MONTHLY_INT} -gt 2 || "$MONTHLY_INT" -ge 50 ]]; then MONTHLY_COLOR="$RED"
     elif [[ "$MONTHLY_INT" -ge 20 ]]; then MONTHLY_COLOR="$YELLOW"
     else MONTHLY_COLOR="$GREEN"; fi
-    [ -n "$LINE3" ] && LINE3+="$SEP"
-    LINE3+="${GRAY}$(date -u +%b) ${RESET}${MONTHLY_COLOR}${MONTH_ICON}\$${MONTHLY_COST}${RESET}"
+    MONTHLY_FIELD="${SEP}${GRAY}$(LC_ALL=C date -u +%b) ${RESET}${MONTHLY_COLOR}${MONTH_ICON}\$${MONTHLY_COST}${RESET}"
   fi
 fi
 
-[ -n "$LINE3" ] && LINE3="${CLAUDE_ICON} ${LINE3}"
+LINE3=$(quota_row "${CLAUDE_ICON} " "${claude_windows[0]}" "${claude_windows[1]:-}" \
+  "${claude_resets[0]:-}" "${claude_resets[1]:-}" "$MONTHLY_FIELD" "${claude_caps[0]:-}" "${claude_caps[1]:-}")
 
 # ── Line 4: Codex Quota ───────────────────────────────────
 LINE4=""
@@ -592,22 +660,28 @@ render = runpy.run_path(sys.argv[1]).get("render_cached")
 if render is not None:
     render()
 ' "$CODEX_HELPER" 2>/dev/null)
+  codex_windows=() codex_resets=() codex_caps=()
+  codex_prefix="${CODEX_ICON} "
   while IFS='|' read -r label pct reset_at window freshness; do
-    if [ -n "$LINE4" ]; then
-      LINE4+="$SEP"
-    else
-      LINE4+="${CODEX_ICON} "
-      [ "$freshness" != stale ] || LINE4+="${DIM}(stale)${RESET} "
+    if [[ "$label" = login ]]; then
+      LINE4="${codex_prefix}${DIM}(codex login needed)${RESET}"
+      break
     fi
-    color=$(rl_color_timed "$pct" "$reset_at" "$window")
-    bar=$(rl_bar "$pct")
-    LINE4+="${GRAY}${label} ${RESET}${color}${BAR_OPEN}${bar}${BAR_CLOSE} $(fmt_pct "$pct")${RESET}"
+    if [[ ${#codex_windows[@]} = 0 && "$freshness" = stale ]]; then
+      codex_prefix+="${DIM}(stale)${RESET} "
+    fi
+    codex_windows+=("$(quota_window "$label" "$pct" "$reset_at" "$window")")
     if [ "$reset_at" -gt 0 ]; then
-      LINE4+=" ${GRAY}${RESET_LABEL}${RESET} ${CYAN}$(fmt_reset "$reset_at")${RESET}$(fmt_cap "$pct" "$reset_at" "$window")"
+      codex_resets+=("$(quota_reset "$reset_at")")
+      codex_caps+=("$(fmt_cap "$pct" "$reset_at" "$window")")
+    else
+      codex_resets+=("") codex_caps+=("")
     fi
   done < <(jq -r '
     def uint(max):
       if type == "number" and . >= 0 and . <= max and . == floor then floor else 0 end;
+    if .error == "auth" then "login"
+    else
     . as $quota
     | ("primary", "secondary") as $key
     | select($quota["has_" + $key] == true)
@@ -623,7 +697,12 @@ if render is not None:
         $window,
         (if $quota.stale == true then "stale" else "fresh" end)
       ] | join("|")
+    end
   ' <<< "$CODEX_QUOTA" 2>/dev/null)
+  if [[ ${#codex_windows[@]} -gt 0 ]]; then
+    LINE4=$(quota_row "$codex_prefix" "${codex_windows[0]}" "${codex_windows[1]:-}" \
+      "${codex_resets[0]}" "${codex_resets[1]:-}" "" "${codex_caps[0]}" "${codex_caps[1]:-}")
+  fi
 fi
 
 # ── Output ────────────────────────────────────────────────

@@ -9,12 +9,14 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 
 CACHE_FILE = os.path.expanduser("~/.claude/.codex_quota_cache.json")
 CACHE_TTL = 300
 MAX_CACHE_AGE = 3600
 RETRY_DELAY = 60
+AUTH_RETRY_DELAY = 900
 AUTH_FILE = os.path.expanduser("~/.codex/auth.json")
 API_URL = "https://chatgpt.com/backend-api/codex/usage"
 
@@ -131,11 +133,22 @@ def fetch_quota(credentials=None):
 
 
 def refresh(credentials):
-    write_cache(CACHE_FILE + ".retry", {
+    retry_path = CACHE_FILE + ".retry"
+    retry = {
         "_account_id": credentials[1],
         "_cached_at": time.time(),
-    })
-    return fetch_quota(credentials)
+    }
+    write_cache(retry_path, retry)
+    try:
+        result = fetch_quota(credentials)
+    except urllib.error.HTTPError as error:
+        if error.code not in (401, 403):
+            raise
+        error.close()
+        write_cache(retry_path, {**retry, "error": "auth"})
+        return {"error": "auth"}
+    os.unlink(retry_path)
+    return result
 
 
 def quota(background):
@@ -154,8 +167,12 @@ def quota(background):
         cached = load_cache(account_id, max_age=max_age)
         if cached is not None and not cached.get("stale"):
             return cached
-        if load_cache(account_id, CACHE_FILE + ".retry", RETRY_DELAY) is not None:
-            return cached
+        retry = load_cache(account_id, CACHE_FILE + ".retry", AUTH_RETRY_DELAY)
+        if retry is not None:
+            if retry.get("error") == "auth":
+                return {"error": "auth"}
+            if time.time() - retry["_cached_at"] < RETRY_DELAY:
+                return cached
         if not background:
             return refresh(credentials)
         # The worker inherits the lock and releases it on exit.

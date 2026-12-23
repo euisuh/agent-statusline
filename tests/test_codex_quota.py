@@ -172,6 +172,33 @@ class CodexQuotaTests(unittest.TestCase):
         worker.assert_not_called()
         self.urlopen.assert_called_once()
 
+    def test_auth_failure_is_reported_until_retry_and_success_clears_it(self):
+        for code in (401, 403):
+            with self.subTest(code=code):
+                start = 1000
+                self.urlopen.side_effect = HTTPError(codex_quota.API_URL, code, "auth", {}, None)
+                with patch.object(codex_quota.time, "time", return_value=start):
+                    self.assertEqual(codex_quota.refresh(("t", "a")), {"error": "auth"})
+                with (patch.object(codex_quota.time, "time", return_value=start + 899),
+                      patch.object(codex_quota.subprocess, "Popen") as worker,
+                      patch("sys.stdout", new_callable=io.StringIO) as output):
+                    codex_quota.render_cached()
+                    self.assertEqual(json.loads(output.getvalue()), {"error": "auth"})
+                    worker.assert_not_called()
+
+                self.urlopen.side_effect = None
+                self.response.read.return_value = json.dumps({
+                    "rate_limit": {"primary_window": {"used_percent": 10, "reset_after_seconds": 1}},
+                }).encode()
+                with patch.object(codex_quota.time, "time", return_value=start + 900):
+                    self.assertEqual(codex_quota.quota(background=False)["primary_pct"], 10)
+                    self.assertFalse(self.cache_file.with_suffix(".json.retry").exists())
+                with (patch.object(codex_quota.time, "time", return_value=start + 901),
+                      patch.object(codex_quota.subprocess, "Popen") as worker):
+                    self.assertIsNone(codex_quota.quota(background=True))
+                    worker.assert_called_once()
+                self.cache_file.unlink()
+
     def test_stale_sample_prints_during_refresh_and_backoff(self):
         sample = {
             "_account_id": "a", "_cached_at": 600,

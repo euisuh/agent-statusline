@@ -134,6 +134,21 @@ class RendererTests(unittest.TestCase):
             colored = self.terminal.render(renderer, {}, color=True)[-1]
             self.assertIn("\x1b[2m(stale)\x1b[0m", colored)
 
+    def test_codex_auth_error_prompts_login(self):
+        self.terminal.install_quota({"error": "auth"})
+        for renderer in RENDERERS:
+            self.assertIn("(codex login needed)", self.terminal.render(renderer, {})[3])
+
+    def test_unicode_bar_tips_are_valid_utf8_in_c_locale(self):
+        for percent in (98, 99, 100):
+            with self.subTest(percent=percent):
+                lines = self.terminal.render(RENDERERS[1], {
+                    "context_window": {"used_percentage": percent, "context_window_size": 2000000},
+                    "rate_limits": {"five_hour": {"used_percentage": percent}},
+                })
+                self.assertIn(f"{'█' * 11}▶ {percent}%/2M", lines[0])
+                self.assertIn(f"{'▪' * 7}▶ {percent:3d}%", lines[2])
+
     def test_exponent_cost_uses_red_threshold(self):
         for renderer, red in zip(RENDERERS, ("\x1b[91m", "\x1b[38;5;196m")):
             with self.subTest(renderer=renderer.name):
@@ -238,7 +253,51 @@ class RendererTests(unittest.TestCase):
                 self.assertIn("$9.000", self.terminal.render(renderer, {}, **env)[2])
                 usage.write_text(f'{{"timestamp":"{MONTH}-01","costUSD":16}}\n')  # new size
                 self.assertIn("$16.000", self.terminal.render(renderer, {}, **env)[2])
+                spend.write_text(spend.read_text().replace("16.000", "19.000"))
+                self.terminal.set_time(NOW + 4600)
+                self.assertIn("$16.000", self.terminal.render(renderer, {}, **env)[2])
         self.terminal.set_time(NOW)
+
+    def test_spend_cache_detects_same_size_and_second_edits_and_replacements(self):
+        usage = self.terminal.claude / "usage.jsonl"
+        self.terminal.write_usage(f'{{"timestamp":"{MONTH}-01","costUSD":5}}\n')
+        initial_time = NOW * 10**9
+        os.utime(usage, ns=(initial_time, initial_time))
+        renderer = RENDERERS[0]
+        self.assertIn("$5.000", self.terminal.render(renderer, {})[2])
+        self.terminal.set_time(NOW + 60)
+        usage.write_text(usage.read_text().replace(":5", ":6"))
+        os.utime(usage, ns=(initial_time, initial_time + 500_000_000))
+        self.assertIn("$6.000", self.terminal.render(renderer, {})[2])
+        self.terminal.set_time(NOW + 120)
+        replacement = usage.with_suffix(".new")
+        replacement.write_text(usage.read_text().replace(":6", ":7"))
+        os.utime(replacement, ns=(initial_time, initial_time + 500_000_000))
+        replacement.replace(usage)
+        self.assertIn("$7.000", self.terminal.render(renderer, {})[2])
+
+    def test_budget_guard_denies_at_threshold_and_rechecks_changed_log(self):
+        home = self.terminal.home
+        env = dict(GIT_ENV, HOME=str(home), XDG_CACHE_HOME=str(home / ".cache"),
+                   PATH=f'{home}{os.pathsep}{os.environ["PATH"]}')
+        def guard(limit):
+            return subprocess.run(["bash", str(RENDERERS[0]), "--budget-guard", limit],
+                                  env=env, input="{}", capture_output=True, text=True, timeout=5)
+
+        self.assertEqual(guard("5").stdout, "")
+        self.terminal.write_usage(f'{{"timestamp":"{MONTH}-01","costUSD":4.999}}\n')
+        self.assertEqual(guard("5").stdout, "")
+        self.terminal.write_usage(f'{{"timestamp":"{MONTH}-01","costUSD":5}}\n')
+        denied = guard("5")
+        self.assertEqual(denied.returncode, 0)
+        decision = json.loads(denied.stdout)["hookSpecificOutput"]
+        self.assertEqual(decision["hookEventName"], "PreToolUse")
+        self.assertEqual(decision["permissionDecision"], "deny")
+        self.assertIn("$5.000", decision["permissionDecisionReason"])
+        self.terminal.write_usage("malformed\n")
+        unavailable = guard("5")
+        self.assertEqual((unavailable.returncode, unavailable.stdout), (0, ""))
+        self.assertEqual(guard("0").returncode, 1)
 
     def test_cap_forecast_only_when_pace_hits_limit_before_reset(self):
         def limits(pct):
@@ -271,9 +330,10 @@ class RendererTests(unittest.TestCase):
                 self.assertIn("$5.000", lines[2])
         self.assertFalse((home / "relative").exists())
         self.assertEqual(target.read_text(), "sentinel")
-        self.assertEqual(
+        info = usage.stat()
+        self.assertRegex(
             (cache_dir / "monthly-spend").read_text(),
-            f"3|{NOW}|{MONTH}|5.000|{usage.stat().st_size}:{int(usage.stat().st_mtime)}\n",
+            rf"^4\|{NOW}\|{MONTH}\|5\.000\|{info.st_dev}:{info.st_ino}:{info.st_size}:.+\n$",
         )
         self.assertEqual((cache_dir / "monthly-spend").stat().st_mode & 0o777, 0o600)
         self.assertEqual(sorted(path.name for path in cache_dir.iterdir()), ["monthly-spend", "monthly-spend.tmp"])
@@ -396,6 +456,16 @@ class RendererTests(unittest.TestCase):
                 self.assertIn("--untracked-files=normal", args)
                 calls.unlink()
 
+    def test_git_uses_trusted_project_when_current_dir_is_nested(self):
+        home = self.terminal.home
+        subprocess.run(["git", "init", "-q", "-b", "fixture", str(home)], env=GIT_ENV, check=True)
+        nested = home / "nested"
+        nested.mkdir()
+        payload = {"workspace": {"current_dir": str(nested), "project_dir": str(home)}}
+        for renderer in RENDERERS:
+            self.assertRegex(self.terminal.render(renderer, payload, trusted=home)[1], r"nested.*fixture")
+            self.assertIn("nested (git off)", self.terminal.render(renderer, payload)[1])
+
     def test_slow_and_oversized_git_status_is_unknown(self):
         home = self.terminal.home
         (home / ".git").mkdir()
@@ -508,6 +578,29 @@ class RendererTests(unittest.TestCase):
                     self.assertEqual(len(lines), 3)
                     self.assertLessEqual(max(map(cells, lines)), columns)
                     self.assertEqual(cells(lines[1]), 15 if renderer.name.startswith("statusline.ascii") else 14)
+
+        resets = (NOW + 9000, NOW + 302400)
+        payload["rate_limits"] = {
+            key: {"used_percentage": 80, "resets_at": reset}
+            for key, reset in zip(("five_hour", "seven_day"), resets)
+        }
+        self.terminal.install_quota({
+            "has_primary": True, "primary_pct": 80, "primary_window_secs": 18000,
+            "primary_reset_at": resets[0], "has_secondary": True, "secondary_pct": 80,
+            "secondary_window_secs": 604800, "secondary_reset_at": resets[1],
+        })
+        self.terminal.write_usage(f'{{"timestamp":"{MONTH}-01","costUSD":123}}\n')
+        for renderer in RENDERERS:
+            for columns in (60, 80, 120):
+                with self.subTest(renderer=renderer.name, columns=columns, forecasts=True):
+                    lines = self.terminal.render(renderer, payload, columns)
+                    self.assertEqual(len(lines), 4)
+                    for row in lines[2:]:
+                        self.assertLessEqual(cells(row), columns)
+                        self.assertEqual(row.count("80%"), 2)
+                        if columns == 120:
+                            self.assertEqual(row.count("cap ~"), 2)
+                    self.assertIn("$123.000", lines[2])
 
 
 def benchmark(samples, max_ms, large_worktree=False, large_usage_log=False):
