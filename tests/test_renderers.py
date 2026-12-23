@@ -38,6 +38,10 @@ class TerminalFixture:
         self.home = Path(directory).resolve()
         self.claude = self.home / ".claude"
         self.claude.mkdir()
+        self.install = self.home / "install"
+        self.install.mkdir()
+        for source in [*RENDERERS, ROOT / "statusline-render.sh", ROOT / "usage_spend.py"]:
+            shutil.copyfile(source, self.install / source.name)
         self.clock = self.home / "date"
         self.set_time(NOW)
 
@@ -61,7 +65,7 @@ class TerminalFixture:
     def usage_command(self, *args, cache=None):
         env = dict(GIT_ENV, HOME=str(self.home), XDG_CACHE_HOME=str(cache or self.home / ".cache"),
                    PATH=f'{self.home}{os.pathsep}{os.environ["PATH"]}')
-        return subprocess.run(["bash", str(RENDERERS[0]), *args], env=env, input="{}",
+        return subprocess.run(["bash", str(self.install / RENDERERS[0].name), *args], env=env, input="{}",
                               capture_output=True, text=True, check=True, timeout=5).stdout
 
     def render(self, renderer, payload, columns=80, trusted=None, color=False, **env_overrides):
@@ -69,6 +73,9 @@ class TerminalFixture:
                    PATH=f'{self.home}{os.pathsep}{os.environ["PATH"]}',
                    LC_ALL="C", XDG_CACHE_HOME=str(self.home / ".cache"),
                    STATUSLINE_TRUSTED_WORKSPACE=str(trusted or ""))
+        env.pop("STATUSLINE_LOG_USAGE", None)
+        if renderer in RENDERERS:
+            renderer = self.install / renderer.name
         env.update(env_overrides)
         result = subprocess.run(
             ["bash", str(renderer)],
@@ -110,7 +117,7 @@ class RendererTests(unittest.TestCase):
         helper.write_text("raise RuntimeError('do not execute this helper')\n")
         env = dict(GIT_ENV, HOME=str(home), XDG_CACHE_HOME=str(home / "cache"),
                    STATUSLINE_TRUSTED_WORKSPACE="")
-        args = ["bash", str(RENDERERS[0]), "--doctor"]
+        args = ["bash", str(self.terminal.install / RENDERERS[0].name), "--doctor"]
         result = subprocess.run(args, env=env, capture_output=True, text=True, check=True, timeout=5)
         self.assertIn("jq-", result.stdout)
         self.assertIn("Git: off", result.stdout)
@@ -127,6 +134,64 @@ class RendererTests(unittest.TestCase):
         self.assertIn("not a physical worktree root", result.stdout)
         self.assertIn("Spend cache: bypassed", result.stdout)
         self.assertIn("helper unreadable", result.stdout)
+
+    def test_checkout_helper_wins_through_renderer_symlink(self):
+        helper = self.terminal.install / "codex_quota.py"
+        helper.write_text("def render_cached(): print('{\"has_primary\":true,\"primary_pct\":42,"
+                          "\"primary_window_secs\":604800}')\n")
+        self.terminal.install_quota({"error": "auth"})
+        link = self.terminal.home / "statusline-render.sh"
+        link.symlink_to(Path("install/statusline-render.sh"))
+        self.assertIn("42%", self.terminal.render(link, {})[-1])
+
+    def test_missing_usage_helper_does_not_block_and_doctor_reports_it(self):
+        self.terminal.write_usage(f'{{"timestamp":"{MONTH}-01","costUSD":100}}\n')
+        (self.terminal.install / "usage_spend.py").unlink()
+        renderer = self.terminal.install / "statusline-render.sh"
+        env = dict(GIT_ENV, HOME=str(self.terminal.home), STATUSLINE_TRUSTED_WORKSPACE="")
+        for args, code, message in (
+            (("--budget-guard", "1"), 0, ""),
+            (("--report",), 1, "Usage helper: missing"),
+            (("--doctor",), 1, "Usage helper: missing"),
+        ):
+            with self.subTest(args=args):
+                res = subprocess.run(["bash", str(renderer), *args], env=env, input="{}",
+                                     text=True, capture_output=True, timeout=5)
+                self.assertEqual(res.returncode, code, res.stderr)
+                self.assertIn(message, res.stdout + res.stderr)
+
+    def test_opt_in_usage_logger_updates_spend_and_records_trusted_branch(self):
+        home = self.terminal.home
+        subprocess.run(["git", "init", "-q", "-b", "fixture", str(home)], env=GIT_ENV, check=True)
+        payload = {"session_id": "session", "workspace": {"current_dir": str(home), "project_dir": str(home)},
+                   "model": {"display_name": "Test"}, "cost": {"total_cost_usd": 1.25, "total_duration_ms": 100}}
+        log = self.terminal.claude / "usage.jsonl"
+        self.terminal.render(RENDERERS[0], payload)
+        self.assertFalse(log.exists())
+        for renderer, total, duration in zip(RENDERERS, (1.25, 3), (100, 200)):
+            payload["cost"].update(total_cost_usd=total, total_duration_ms=duration)
+            lines = self.terminal.render(renderer, payload, trusted=home, STATUSLINE_LOG_USAGE="1")
+            self.assertIn(f"${total:.3f}", lines[2])
+        records = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual([record["costUSD"] for record in records], [1.25, 1.75])
+        self.assertEqual([record["branch"] for record in records], ["fixture", "fixture"])
+
+    def test_project_budget_warns_then_denies_and_keeps_global_budget(self):
+        def check(total, label="fixture", global_limit="100"):
+            self.terminal.write_usage(f'{{"timestamp":"{MONTH}-01","project":"fixture","costUSD":{total}}}\n')
+            output = self.terminal.usage_command("--budget-guard", global_limit, "--project", f"{label}=10")
+            return json.loads(output or "{}")
+
+        self.assertEqual(check(1), {})
+        warning = check(7)
+        self.assertIn("on pace", warning["systemMessage"])
+        self.assertNotIn("hookSpecificOutput", warning)
+        warning = check(8)
+        self.assertIn("80%", warning["systemMessage"])
+        self.assertNotIn("hookSpecificOutput", warning)
+        self.assertIn('Project "fixture"', check(10)["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertEqual(check(10, "other"), {})
+        self.assertIn("Logged spend", check(10, "other", "10")["hookSpecificOutput"]["permissionDecisionReason"])
 
     def test_stale_codex_sample_is_marked(self):
         self.terminal.install_quota({
@@ -287,7 +352,7 @@ class RendererTests(unittest.TestCase):
         env = dict(GIT_ENV, HOME=str(home), XDG_CACHE_HOME=str(home / ".cache"),
                    PATH=f'{home}{os.pathsep}{os.environ["PATH"]}')
         def guard(limit):
-            return subprocess.run(["bash", str(RENDERERS[0]), "--budget-guard", limit],
+            return subprocess.run(["bash", str(self.terminal.install / RENDERERS[0].name), "--budget-guard", limit],
                                   env=env, input="{}", capture_output=True, text=True, timeout=5)
 
         self.assertEqual(guard("5").stdout, "")

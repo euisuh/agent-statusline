@@ -196,25 +196,34 @@ Recommended values:
 
 Both variants read monthly spend from `~/.claude/usage.jsonl`. If nothing else
 writes that file, set `STATUSLINE_LOG_USAGE=1` in the statusline command's
-environment. Each render then appends the change in `cost.total_cost_usd` per
-`session_id`, tagged with `project`, `branch`, and `model`, so the spend row,
-`--budget-guard`, and `--report` work without a separate logger. Leave it unset
-if another tool already logs, or spend is counted twice.
- They sum
-finite, nonnegative numeric costs for the current UTC month. ISO timestamps
-with offsets are converted to UTC. Date-only values and timestamps without an
-offset are interpreted as UTC. A malformed
-final line without a newline is treated as an append in progress. Other
-malformed records hide monthly spend on the next scan. Dollar amounts use a
-decimal point regardless of locale.
+environment. Each render appends the change in `cost.total_cost_usd` per
+`session_id` with the available project, branch, and model tags. The project
+tag is the project directory's basename. The branch tag uses trusted Git
+inspection, then Claude Code's linked-worktree name when available.
+Leave logging unset if another tool writes the file to avoid double-counting.
 
-Both variants share a monthly spend cache. After the first 60 seconds, the
-renderer checks the log's device, inode, size, and modification and change
-timestamps, using subsecond precision where available. It rescans the log at
-least hourly while rendering. An absolute
-`XDG_CACHE_HOME` sets its base directory, with `~/.cache` as the fallback.
-The renderers compute spend directly if the `agent-statusline` cache
-directory is unavailable, is a symlink, or lacks owner-only permissions.
+The spend row, guard, and report sum finite, nonnegative numeric costs for
+the current UTC month. ISO timestamps with offsets are converted to UTC.
+Date-only values and timestamps without an offset are interpreted as UTC.
+A malformed final line without a newline is treated as an append in
+progress. Other malformed records, including records over 1 MiB, hide
+monthly spend on the next scan. Dollar amounts use a decimal point regardless
+of locale.
+
+The built-in logger leaves an unterminated log untouched so an in-progress
+or interrupted record cannot corrupt the next entry. Complete or repair the
+last line before logging resumes. It uses Claude's elapsed session duration
+to discard out-of-order snapshots. Older payloads without duration retain
+the counter-reset behavior. Session state expires after 30 days of
+inactivity. An interruption after saving state can omit one delta.
+
+Both variants share a monthly spend cache. The renderer checks the log's
+device, inode, size, and modification and change timestamps after the first
+60 seconds, or immediately when built-in logging is enabled. It rescans the
+log at least hourly while rendering. An absolute `XDG_CACHE_HOME` sets its base
+directory, with `~/.cache` as the fallback. The renderers compute spend
+directly if the `agent-statusline` cache directory is unavailable, is a symlink,
+or lacks owner-only permissions.
 
 Quota rows (Claude 5h/7d and Codex windows with a known length) append
 `cap ~38m` when the pace since the window opened would reach 100% before the
@@ -252,16 +261,29 @@ matcher for your workflow. [Claude Code hook settings](https://code.claude.com/d
 ```
 
 The guard compares unrounded spend with the limit. After its first scan, it
-reads only new bytes from append-only logs and waits for a newline before
-counting a record. It rescans after rotation, truncation, same-size edits,
-UTC month rollover, or an hour. If a writer changes the file during a check,
+verifies the saved log prefix before parsing newly appended records. It waits
+for a newline before counting a record and rescans after a prefix edit,
+rotation, truncation, UTC month rollover, or an hour. If a writer changes the file during a check,
 the guard retries, keeps a denial confirmed by the scanned records, and asks
 you to retry the tool call if the log remains unstable.
 
-A missing or unreadable log leaves the decision to Claude Code. The guard
+A missing or unreadable log or usage helper leaves the decision to Claude Code. The guard
 skips malformed complete lines and reports their count through
 `systemMessage` when it has usable records for the month. Its coverage
 depends on how promptly your usage logger records cost.
+
+Set a tighter budget for one project by using this command in that project's
+hook settings:
+
+```sh
+bash ~/.claude/statusline-render.sh --budget-guard 50 --project 'my-project=20'
+```
+
+Use the exact project label from `--report`. The project budget covers only
+records with that label. Every matching tool call in the configured hook is
+checked against both limits. In this mode, the guard returns a non-blocking
+warning if either total reaches 80% or is projected to exceed its limit by
+the end of the UTC month. A budget denial starts at 100%.
 
 ### Spend report
 
@@ -288,7 +310,8 @@ if the script is missing or errors, LINE4 is simply not rendered.
 
 ### Setup
 
-Copy or update the helper in `~/.claude/` alongside either statusline variant:
+The renderer first looks for the helper beside its resolved script path,
+then in `~/.claude/`. For a standard install, copy or update it with:
 
 ```sh
 cp codex_quota.py ~/.claude/codex_quota.py

@@ -1,5 +1,6 @@
 from decimal import Decimal
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -29,6 +30,29 @@ class BudgetRaceTests(unittest.TestCase):
                 decision = usage_spend.guard(path, cache, "2033-05", 100, Decimal(2))
                 self.assertEqual([call.args[2] for call in scanner.call_args_list], [0, len(record)])
                 self.assertIn("$2.000", decision["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_same_inode_rewrite_and_growth_invalidates_checkpoint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "cache"
+            path = Path(directory) / "usage.jsonl"
+            path.write_text('{"timestamp":"2033-05-01","costUSD":0}\n')
+            inode = path.stat().st_ino
+            self.assertFalse(usage_spend.guard(path, cache, "2033-05", 100, Decimal(5)))
+            with path.open("r+b") as log:
+                log.write(b'{"timestamp":"2033-05-01","costUSD":10}\n{}\n')
+            self.assertEqual(path.stat().st_ino, inode)
+            self.assertIn("$10.000", usage_spend.guard(path, cache, "2033-05", 100, Decimal(5))
+                          ["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_oversized_line_is_skipped_and_scanning_resumes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "cache"
+            path = Path(directory) / "usage.jsonl"
+            path.write_bytes(b"x" * (2 * usage_spend.MAX_RECORD) + b"\n"
+                             b'{"timestamp":"2033-05-01","costUSD":10}\n')
+            result = usage_spend.guard(path, cache, "2033-05", 100, Decimal(5))
+            self.assertIn("1 malformed", result["systemMessage"])
+            self.assertEqual(result["hookSpecificOutput"]["permissionDecision"], "deny")
 
     def test_replacement_shrink_and_month_rollover_reset_checkpoint(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -75,3 +99,60 @@ class LoggerTests(unittest.TestCase):
             self.assertEqual(records[0]["timestamp"], "2030-03-17T17:46:40Z")
             self.assertTrue(usage_spend.guard(path, cache, "2030-03", 100, Decimal(5)))
             self.assertFalse(usage_spend.guard(path, cache, "2030-03", 100, Decimal(6)))
+
+
+    def test_stale_snapshot_is_ignored_and_decimal_cost_is_preserved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "cache"
+            path = Path(directory) / "usage.jsonl"
+            for cost, duration in (("1.999999999999999999", 20), ("1", 10),
+                                   ("1.999999999999999999", 20)):
+                payload = ('{"session_id":"a","workspace":{"git_worktree":"feature"},'
+                           f'"cost":{{"total_cost_usd":{cost},"total_duration_ms":{duration}}}}}')
+                usage_spend.log_usage(path, cache, 1_900_000_000, "", payload)
+            records = path.read_text().splitlines()
+            self.assertEqual(len(records), 1)
+            self.assertEqual(json.loads(records[0], parse_float=Decimal)["costUSD"],
+                             Decimal("1.999999999999999999"))
+            self.assertEqual(json.loads(records[0])["branch"], "feature")
+            self.assertFalse(usage_spend.guard(path, cache, "2030-03", 100, Decimal(2)))
+
+    def test_incomplete_tail_and_short_write_leave_delta_retryable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "cache"
+            path = Path(directory) / "usage.jsonl"
+            original = b'{"timestamp":"2030-03-17","costUSD":1}'
+            path.write_bytes(original)
+            payload = '{"session_id":"a","cost":{"total_cost_usd":2}}'
+            usage_spend.log_usage(path, cache, 1_900_000_000, "", payload)
+            self.assertEqual(path.read_bytes(), original)
+            path.write_bytes(original + b"\n")
+            write = os.write
+            with patch.object(os, "write", side_effect=lambda fd, line: write(fd, line[:4])):
+                with self.assertRaises(OSError):
+                    usage_spend.log_usage(path, cache, 1_900_000_000, "", payload)
+            self.assertEqual(path.read_bytes(), original + b"\n")
+            expired = cache / "logged-old"
+            expired.touch()
+            os.utime(expired, (1, 1))
+            usage_spend.log_usage(path, cache, 1_900_000_000, "", payload)
+            self.assertFalse(expired.exists())
+            self.assertEqual([json.loads(line)["costUSD"] for line in path.read_text().splitlines()], [1, 2])
+
+
+    def test_interruption_after_append_does_not_repeat_delta(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "cache"
+            path = Path(directory) / "usage.jsonl"
+            payload = '{"session_id":"a","cost":{"total_cost_usd":2,"total_duration_ms":20}}'
+            write = os.write
+
+            def interrupt_after_write(fd, line):
+                write(fd, line)
+                raise KeyboardInterrupt
+
+            with patch.object(os, "write", side_effect=interrupt_after_write):
+                with self.assertRaises(KeyboardInterrupt):
+                    usage_spend.log_usage(path, cache, 1_900_000_000, "", payload)
+            usage_spend.log_usage(path, cache, 1_900_000_000, "", payload)
+            self.assertEqual([json.loads(line)["costUSD"] for line in path.read_text().splitlines()], [2])

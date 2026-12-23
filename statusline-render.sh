@@ -3,8 +3,19 @@
 cache_root="${XDG_CACHE_HOME:-}"
 [[ "$cache_root" = /* ]] || cache_root="$HOME/.cache"
 cache_dir="$cache_root/agent-statusline"
-USAGE_HELPER="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/usage_spend.py"
-CODEX_HELPER="$HOME/.claude/codex_quota.py"
+renderer=${BASH_SOURCE[0]}
+for (( links=0; links<40; links++ )); do
+  [[ -L "$renderer" ]] || break
+  target=$(readlink "$renderer") || break
+  case "$target" in
+    /*) renderer=$target ;;
+    *) renderer="$(dirname -- "$renderer")/$target" ;;
+  esac
+done
+renderer_dir=$(CDPATH='' cd -- "$(dirname -- "$renderer")" && pwd -P)
+USAGE_HELPER="$renderer_dir/usage_spend.py"
+CODEX_HELPER="$renderer_dir/codex_quota.py"
+[[ -f "$CODEX_HELPER" ]] || CODEX_HELPER="$HOME/.claude/codex_quota.py"
 
 cache_mode() {
   stat -c '%a:%u' "$1" 2>/dev/null || stat -f '%Lp:%u' "$1"
@@ -53,6 +64,11 @@ if [ "${1:-}" = --doctor ]; then
     echo 'Spend cache: ready'
   else
     echo 'Spend cache: created on first use'
+  fi
+
+  if [[ ! -f "$USAGE_HELPER" || ! -r "$USAGE_HELPER" ]]; then
+    echo 'Usage helper: missing or unreadable next to renderer'
+    status=1
   fi
 
   if [ ! -f "$CODEX_HELPER" ]; then
@@ -108,7 +124,7 @@ monthly_spend() (
      [[ "$version" = 4 && "$month" = "$THIS_MONTH" &&
         "$stamp" =~ ^(0|[1-9][0-9]{0,14})$ && "$cost" =~ ^[0-9]+[.][0-9]{3}$ ]] &&
      (( stamp <= NOW_EPOCH )) &&
-     { (( NOW_EPOCH - stamp < 60 )) ||
+     { ( [[ "${STATUSLINE_LOG_USAGE:-}" != 1 ]] && (( NOW_EPOCH - stamp < 60 )) ) ||
        { (( NOW_EPOCH - stamp < 3600 )) && [[ -n "$current" && "$ident" = "$current" ]]; }; }; then
     printf '%s' "$cost"
     return
@@ -132,14 +148,16 @@ monthly_spend() (
 USAGE_FILE="$HOME/.claude/usage.jsonl"
 
 if [[ "${1:-}" = --budget-guard ]]; then
-  if [[ $# != 2 || ! "$2" =~ ^(0|[1-9][0-9]{0,11})([.][0-9]{1,3})?$ ]] ||
-     ! jq -en --argjson limit "$2" '$limit > 0' >/dev/null; then
-    echo 'Usage: --budget-guard POSITIVE_USD_LIMIT' >&2
+  if [[ $# != 2 && ( $# != 4 || "$3" != --project ) ]]; then
+    echo 'Usage: --budget-guard POSITIVE_USD_LIMIT [--project NAME=POSITIVE_USD_LIMIT]' >&2
     exit 1
   fi
-  [[ -f "$USAGE_FILE" ]] || exit 0
+  [[ -f "$USAGE_HELPER" && -r "$USAGE_HELPER" ]] || exit 0
   THIS_MONTH=$(date -u +%Y-%m)
-  exec python3 -I "$USAGE_HELPER" --budget-guard "$USAGE_FILE" "$THIS_MONTH" "$cache_dir" "$NOW_EPOCH" "$2"
+  shift
+  # Python exit 2 (including a raced helper removal) must never block a tool.
+  python3 -I "$USAGE_HELPER" --budget-guard "$USAGE_FILE" "$THIS_MONTH" "$cache_dir" "$NOW_EPOCH" "$@" || exit 1
+  exit 0
 fi
 
 if [[ "${1:-}" = --report ]]; then
@@ -147,7 +165,12 @@ if [[ "${1:-}" = --report ]]; then
     echo 'Usage: --report [YYYY-MM]' >&2
     exit 1
   fi
-  exec python3 -I "$USAGE_HELPER" --report "$USAGE_FILE" "${2:-$(date -u +%Y-%m)}" "$NOW_EPOCH"
+  if [[ ! -f "$USAGE_HELPER" || ! -r "$USAGE_HELPER" ]]; then
+    echo 'Usage helper: missing or unreadable next to renderer' >&2
+    exit 1
+  fi
+  python3 -I "$USAGE_HELPER" --report "$USAGE_FILE" "${2:-$(date -u +%Y-%m)}" "$NOW_EPOCH" || exit 1
+  exit 0
 fi
 
 input=$(cat)
