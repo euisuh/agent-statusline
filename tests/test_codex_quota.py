@@ -267,6 +267,66 @@ class CodexQuotaTests(unittest.TestCase):
             fcntl.flock(inherited[0], fcntl.LOCK_UN)
         self.urlopen.assert_not_called()
 
+    def test_real_worker_holds_lock_until_exit(self):
+        import fcntl
+        import http.server
+        import subprocess
+        import threading
+
+        body = json.dumps({"rate_limit": {"primary_window": {
+            "used_percent": 55, "reset_after_seconds": 3000,
+            "reset_at": 4102444800, "limit_window_seconds": 18000}}}).encode()
+        hits = []
+
+        class Slow(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(1)
+                time.sleep(1)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Slow)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/"
+        # Run the real worker file with test paths/URL swapped in; keeps -I, pass_fds and alarm.
+        runner = (
+            "import re,sys;src=open(sys.argv[1]).read();"
+            "src=re.sub(r'^(CACHE_FILE|AUTH_FILE|API_URL) = .*$',"
+            "lambda m:m.group(1)+' = '+repr(sys.argv[{'CACHE_FILE':2,'AUTH_FILE':3,'API_URL':4}[m.group(1)]]),"
+            "src,flags=re.M);sys.argv=[sys.argv[1],'--refresh-worker'];"
+            "exec(compile(src,'codex_quota.py','exec'),{'__name__':'__main__','__file__':'codex_quota.py'})"
+        )
+        started = []
+        real_popen = subprocess.Popen
+
+        def launch(args, **kwargs):
+            argv = [args[0], "-I", "-c", runner, args[2],
+                    str(self.cache_file), str(self.auth_file), url]
+            started.append(real_popen(argv, **kwargs))
+            return started[-1]
+
+        self.cache_file.write_text(json.dumps({
+            "_account_id": "a", "_cached_at": time.time() - 400,
+            "has_primary": True, "primary_pct": 10,
+            "primary_reset_at": 4102444800}))
+        with patch.object(codex_quota.subprocess, "Popen", side_effect=launch):
+            first = codex_quota.quota(background=True)
+            second = codex_quota.quota(background=True)
+        self.assertEqual((first["primary_pct"], second["primary_pct"]), (10, 10))
+        self.assertEqual(len(started), 1)
+        self.assertEqual(started[0].wait(timeout=15), 0)
+        self.assertEqual(len(hits), 1)
+        with open(str(self.cache_file) + ".lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertEqual(codex_quota.quota(background=True)["primary_pct"], 55)
+
     def test_failed_atomic_replace_preserves_cache(self):
         self.cache_file.write_text("original")
         with patch.object(codex_quota.os, "replace", side_effect=OSError):
