@@ -223,6 +223,37 @@ class RendererTests(unittest.TestCase):
                         self.assertIn("May", usage)
                         self.assertIn(total, usage)
 
+    def test_spend_cache_survives_ttl_while_usage_file_is_unchanged(self):
+        usage = self.terminal.claude / "usage.jsonl"
+        for renderer in RENDERERS:
+            with self.subTest(renderer=renderer.name):
+                cache = self.terminal.home / f"id-{renderer.stem}"
+                self.terminal.set_time(NOW)
+                self.terminal.write_usage(f'{{"timestamp":"{MONTH}-01","costUSD":5}}\n')
+                env = {"XDG_CACHE_HOME": str(cache)}
+                self.assertIn("$5.000", self.terminal.render(renderer, {}, **env)[2])
+                spend = cache / "agent-statusline/monthly-spend"
+                spend.write_text(spend.read_text().replace("5.000", "9.000"))  # sentinel
+                self.terminal.set_time(NOW + 1000)
+                self.assertIn("$9.000", self.terminal.render(renderer, {}, **env)[2])
+                usage.write_text(f'{{"timestamp":"{MONTH}-01","costUSD":16}}\n')  # new size
+                self.assertIn("$16.000", self.terminal.render(renderer, {}, **env)[2])
+        self.terminal.set_time(NOW)
+
+    def test_cap_forecast_only_when_pace_hits_limit_before_reset(self):
+        def limits(pct):
+            return {"rate_limits": {"five_hour": {"used_percentage": pct, "resets_at": NOW + 9000}}}
+        for renderer in RENDERERS:
+            with self.subTest(renderer=renderer.name):
+                self.assertIn("cap ~1h40m", self.terminal.render(renderer, limits(60))[2])
+                self.assertNotIn("cap ~", self.terminal.render(renderer, limits(20))[2])
+        self.terminal.install_quota({
+            "has_primary": True, "primary_pct": 80, "primary_reset_at": NOW + 9000,
+            "primary_window_secs": 18000, "_cached_at": NOW,
+        })
+        for renderer in RENDERERS:
+            self.assertRegex(self.terminal.render(renderer, {})[-1], r"80%.*cap ~37m")
+
     def test_relative_cache_root_and_concurrent_writers(self):
         home = self.terminal.home
         cache_dir = home / ".cache/agent-statusline"
@@ -231,6 +262,7 @@ class RendererTests(unittest.TestCase):
         target.write_text("sentinel")
         (cache_dir / "monthly-spend.tmp").symlink_to(target)
         self.terminal.write_usage(f'{{"timestamp":"{MONTH}-01","costUSD":5}}\n')
+        usage = home / ".claude/usage.jsonl"
         with ThreadPoolExecutor(max_workers=4) as pool:
             for lines in pool.map(
                 lambda renderer: self.terminal.render(renderer, {}, XDG_CACHE_HOME="relative"),
@@ -240,7 +272,8 @@ class RendererTests(unittest.TestCase):
         self.assertFalse((home / "relative").exists())
         self.assertEqual(target.read_text(), "sentinel")
         self.assertEqual(
-            (cache_dir / "monthly-spend").read_text(), f"2|{NOW}|{MONTH}|5.000\n",
+            (cache_dir / "monthly-spend").read_text(),
+            f"3|{NOW}|{MONTH}|5.000|{usage.stat().st_size}:{int(usage.stat().st_mtime)}\n",
         )
         self.assertEqual((cache_dir / "monthly-spend").stat().st_mode & 0o777, 0o600)
         self.assertEqual(sorted(path.name for path in cache_dir.iterdir()), ["monthly-spend", "monthly-spend.tmp"])

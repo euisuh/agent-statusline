@@ -402,6 +402,18 @@ fmt_reset() {
   else printf "%6s" "${m}m"; fi
 }
 
+# " cap ~38m" when the pace so far would hit 100% before the window resets.
+fmt_cap() {
+  local pct="$1" reset_at="${2:-0}" window="${3:-0}"
+  [ "$window" -gt 0 ] && [ "$pct" -ge 10 ] && [ "$reset_at" -gt "$NOW_EPOCH" ] || return 0
+  local remaining=$(( reset_at - NOW_EPOCH ))
+  local elapsed=$(( window - remaining ))
+  [ "$elapsed" -ge $(( window / 10 )) ] || return 0
+  local eta=$(( elapsed * (100 - pct) / pct ))
+  [ "$pct" -lt 100 ] && [ "$eta" -lt "$remaining" ] || return 0
+  printf ' %scap ~%s%s' "$GRAY" "$(fmt_reset $(( NOW_EPOCH + eta )) | tr -d ' ')" "$RESET"
+}
+
 rl_bar() {
   local pct_int="$1"
   local filled=$(( (pct_int * 8 + 50) / 100 ))
@@ -467,7 +479,7 @@ if [ -n "$RL5H_PCT" ]; then
   RL5H_COLOR=$(rl_color_timed "$RL5H_PCT" "$RL5H_RESET" 18000)
   RL5H_BAR=$(rl_bar "$RL5H_PCT")
   RL5H_RESET_FMT=""
-  [ -n "$RL5H_RESET" ] && RL5H_RESET_FMT=" ${GRAY}${RESET_LABEL}${RESET} ${CYAN}$(fmt_reset "$RL5H_RESET")${RESET}"
+  [ -n "$RL5H_RESET" ] && RL5H_RESET_FMT=" ${GRAY}${RESET_LABEL}${RESET} ${CYAN}$(fmt_reset "$RL5H_RESET")${RESET}$(fmt_cap "$RL5H_PCT" "$RL5H_RESET" 18000)"
   LINE3+="${GRAY}5h ${RESET}${RL5H_COLOR}${BAR_OPEN}${RL5H_BAR}${BAR_CLOSE} $(fmt_pct "$RL5H_PCT")${RESET}${RL5H_RESET_FMT}"
 fi
 
@@ -475,7 +487,7 @@ if [ -n "$RL7D_PCT" ]; then
   RL7D_COLOR=$(rl_color_timed "$RL7D_PCT" "$RL7D_RESET" 604800)
   RL7D_BAR=$(rl_bar "$RL7D_PCT")
   RL7D_RESET_FMT=""
-  [ -n "$RL7D_RESET" ] && RL7D_RESET_FMT=" ${GRAY}${RESET_LABEL}${RESET} ${CYAN}$(fmt_reset "$RL7D_RESET")${RESET}"
+  [ -n "$RL7D_RESET" ] && RL7D_RESET_FMT=" ${GRAY}${RESET_LABEL}${RESET} ${CYAN}$(fmt_reset "$RL7D_RESET")${RESET}$(fmt_cap "$RL7D_PCT" "$RL7D_RESET" 604800)"
   [ -n "$LINE3" ] && LINE3+="$SEP"
   LINE3+="${GRAY}7d ${RESET}${RL7D_COLOR}${BAR_OPEN}${RL7D_BAR}${BAR_CLOSE} $(fmt_pct "$RL7D_PCT")${RESET}${RL7D_RESET_FMT}"
 fi
@@ -514,7 +526,8 @@ sum_monthly_spend() {
 }
 
 monthly_spend() (
-  local mode total temp version stamp month cost
+  local mode total temp version stamp month cost ident current
+  current=$(stat -c '%s:%Y' "$USAGE_FILE" 2>/dev/null || stat -f '%z:%m' "$USAGE_FILE" 2>/dev/null)
   if [[ "$cache_dir" != /* ]] ||
      ! (umask 077; mkdir -p -- "$cache_dir") ||
      [[ -L "$cache_dir" ]] ||
@@ -531,10 +544,12 @@ monthly_spend() (
   fi
 
   if [[ -f monthly-spend && ! -L monthly-spend ]] &&
-     IFS='|' read -r version stamp month cost < monthly-spend &&
-     [[ "$version" = 2 && "$month" = "$THIS_MONTH" &&
+     IFS='|' read -r version stamp month cost ident < monthly-spend &&
+     [[ "$version" = 3 && "$month" = "$THIS_MONTH" &&
         "$stamp" =~ ^(0|[1-9][0-9]{0,14})$ && "$cost" =~ ^[0-9]+[.][0-9]{3}$ ]] &&
-     (( stamp <= NOW_EPOCH && NOW_EPOCH - stamp < 60 )); then
+     (( stamp <= NOW_EPOCH )) &&
+     # Unchanged file (size+mtime) keeps the total; otherwise recompute after 60s.
+     { (( NOW_EPOCH - stamp < 60 )) || [[ -n "$current" && "$ident" = "$current" ]]; }; then
     printf '%s' "$cost"
     return
   fi
@@ -542,7 +557,7 @@ monthly_spend() (
   total=$(sum_monthly_spend) || return 1
   if [[ ! -e monthly-spend || -f monthly-spend ]] && [[ ! -L monthly-spend ]] &&
      temp=$(mktemp ./monthly-spend.XXXXXXXX); then
-    if ! printf '2|%s|%s|%s\n' "$NOW_EPOCH" "$THIS_MONTH" "$total" > "$temp" ||
+    if ! printf '3|%s|%s|%s|%s\n' "$NOW_EPOCH" "$THIS_MONTH" "$total" "$current" > "$temp" ||
        ! mv -f -- "$temp" monthly-spend; then
       rm -f -- "$temp"
     fi
@@ -588,7 +603,7 @@ if render is not None:
     bar=$(rl_bar "$pct")
     LINE4+="${GRAY}${label} ${RESET}${color}${BAR_OPEN}${bar}${BAR_CLOSE} $(fmt_pct "$pct")${RESET}"
     if [ "$reset_at" -gt 0 ]; then
-      LINE4+=" ${GRAY}${RESET_LABEL}${RESET} ${CYAN}$(fmt_reset "$reset_at")${RESET}"
+      LINE4+=" ${GRAY}${RESET_LABEL}${RESET} ${CYAN}$(fmt_reset "$reset_at")${RESET}$(fmt_cap "$pct" "$reset_at" "$window")"
     fi
   done < <(jq -r '
     def uint(max):

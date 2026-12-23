@@ -196,10 +196,17 @@ final line without a newline is treated as an append in progress. Other
 malformed records hide monthly spend on the next scan. Dollar amounts use a
 decimal point regardless of locale.
 
-Both variants share a monthly spend cache for up to 60 seconds. An absolute
+Both variants share a monthly spend cache. Entries are reused for 60 seconds,
+and beyond that for as long as `usage.jsonl` keeps the same size and
+modification time, so large logs are not rescanned every refresh. An absolute
 `XDG_CACHE_HOME` sets its base directory, with `~/.cache` as the fallback.
 The renderers compute spend directly if the `agent-statusline` cache
 directory is unavailable, is a symlink, or lacks owner-only permissions.
+
+Quota rows (Claude 5h/7d and Codex windows with a known length) append
+`cap ~38m` when the pace since the window opened would reach 100% before the
+reset. It needs at least 10% usage and 10% of the window elapsed, and is a
+linear projection, not a guarantee.
 
 Both themes render placeholder quota rows when Claude has not provided
 rate-limit data yet. After the next refresh, those placeholders are replaced
