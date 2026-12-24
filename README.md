@@ -313,7 +313,9 @@ same totals, pace and breakdowns; labels are HTML-escaped.
 
 Add `--by-pr` (`--report 2033-05 --by-pr`) to match logged branches to pull
 requests with `gh pr list` and print cost and session count per PR. Branches
-with no PR are omitted; it needs `gh` signed in.
+with no PR are omitted; it needs `gh` signed in. Only records whose `project` matches this
+repo (main checkout or any worktree directory name) count, so same-named branches in other
+projects are not charged to its PRs. `--by-pr` cannot be combined with `--html`.
 
 Add `--json` (`--report 2033-05 --json`) for machine-readable output with
 totals, pace, and per-project, branch, and model breakdowns.

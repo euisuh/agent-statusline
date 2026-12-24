@@ -120,16 +120,21 @@ def identity(info):
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
 
-def prefix_digest(log, size):
-    log.seek(0)
-    digest = hashlib.sha256()
+def hash_range(log, digest, start, end):
+    """Feed bytes [start, end) into a hashlib object and return it."""
+    log.seek(start)
+    size = end - start
     while size:
         chunk = log.read(min(size, MAX_RECORD))
         if not chunk:
             raise OSError("Usage log shrank during scan")
         digest.update(chunk)
         size -= len(chunk)
-    return digest.hexdigest()
+    return digest
+
+
+def prefix_digest(log, size):
+    return hash_range(log, hashlib.sha256(), 0, size).hexdigest()
 
 
 def read_checkpoint(path, month, now, project):
@@ -143,7 +148,7 @@ def read_checkpoint(path, month, now, project):
         mark, offset, cost, bad, count, started, cached_month, label, project_cost, digest = data
         subtotal = Decimal(cost)
         project_total = Decimal(project_cost)
-        if (label == project and cached_month == month and 0 <= now - started < 3600
+        if (label == project and cached_month == month
                 and len(mark) == 5 and all(type(value) is int for value in mark)
                 and type(offset) is int and 0 <= offset <= mark[2]
                 and type(bad) is int and bad >= 0 and type(count) is int and count >= 0
@@ -184,9 +189,12 @@ def totals(path, cache_dir, month, now, project=None, stop=None, name="budget-sp
             before = identity(os.fstat(log.fileno()))
             unchanged = checkpoint and checkpoint[0] == before
             try:
-                append_only = (checkpoint and checkpoint[0][:2] == before[:2]
-                               and checkpoint[0][2] < before[2]
-                               and prefix_digest(log, checkpoint[0][2]) == checkpoint[-1])
+                # One hashing pass: verify the old prefix, then keep hashing the appended bytes.
+                running = None
+                if checkpoint and not unchanged and checkpoint[0][:2] == before[:2] \
+                        and checkpoint[0][2] < before[2]:
+                    running = hash_range(log, hashlib.sha256(), 0, checkpoint[0][2])
+                append_only = running is not None and running.hexdigest() == checkpoint[-1]
                 if unchanged or append_only:
                     _, offset, subtotal, bad, count, started, project_total, digest = checkpoint
                 else:
@@ -202,7 +210,8 @@ def totals(path, cache_dir, month, now, project=None, stop=None, name="budget-sp
                         project_total += cost
 
                 if not unchanged:
-                    digest = prefix_digest(log, before[2])
+                    digest = (hash_range(log, running, checkpoint[0][2], before[2]) if append_only
+                              else hash_range(log, hashlib.sha256(), 0, before[2])).hexdigest()
                     offset, malformed = scan(log, before[2], offset, month, add)
                     bad += malformed
 
@@ -284,9 +293,23 @@ def pr_numbers():
         out = subprocess.run(["gh", "pr", "list", "--state", "all", "--limit", "500",
                               "--json", "number,headRefName"],
                              capture_output=True, text=True, timeout=20, check=True).stdout
-        return {pr["headRefName"]: pr["number"] for pr in json.loads(out)}
+        numbers = {}
+        for pr in reversed(json.loads(out)):  # gh lists newest first; a reused branch keeps its newest PR
+            numbers[pr["headRefName"]] = pr["number"]
+        return numbers
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         return {}
+
+
+def repo_projects():
+    """Logged project labels that belong to the current repo: main checkout and worktree basenames."""
+    try:
+        out = subprocess.run(["git", "worktree", "list", "--porcelain"], capture_output=True,
+                             text=True, timeout=10, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return {os.path.basename(line[9:].rstrip("/")) for line in out.splitlines()
+            if line.startswith("worktree ")}
 
 
 def html_report(data):
@@ -306,13 +329,20 @@ def html_report(data):
 def report(path, month, today, as_json=False, by_pr=False, as_html=False):
     groups = {field: defaultdict(Decimal) for field in ("project", "branch", "model")}
     total = Decimal(0)
+    pr_cost = defaultdict(Decimal)
     pr_sessions = defaultdict(set)
+    mine = repo_projects() if by_pr else set()
+    if by_pr and not mine:
+        print("Warning: not in a git repo; --by-pr cannot filter by project.", file=sys.stderr)
 
     def add(record, cost):
         nonlocal total
         total += cost
-        branch = record.get("branch")
-        if by_pr and isinstance(branch, str):
+        branch, label = record.get("branch"), record.get("project")
+        # Same branch names recur across projects: count only this repo's records.
+        if (by_pr and isinstance(branch, str)
+                and (not mine or (isinstance(label, str) and label[:160] in mine))):
+            pr_cost[branch[:160]] += cost
             pr_sessions[branch[:160]].add(record.get("session_id"))
         for field, amounts in groups.items():
             label = record.get(field)
@@ -324,7 +354,7 @@ def report(path, month, today, as_json=False, by_pr=False, as_html=False):
     if by_pr:
         numbers = pr_numbers()
         prs = defaultdict(lambda: [Decimal(0), set()])
-        for branch, cost in groups["branch"].items():
+        for branch, cost in pr_cost.items():
             if branch in numbers:
                 prs[numbers[branch]][0] += cost
                 prs[numbers[branch]][1] |= pr_sessions[branch]
@@ -404,7 +434,14 @@ def log_usage(path, state_dir, now, branch, payload):
             previous = json.loads(raw) if raw.startswith("[") else [raw.strip() or "0", None]
         except FileNotFoundError:
             pass
-        last, last_duration = Decimal(previous[0]), previous[1]
+        try:
+            last, last_duration = Decimal(previous[0]), previous[1]
+            if not last.is_finite() or last < 0 or (last_duration is not None
+                                                    and (type(last_duration) is not int or last_duration < 0)):
+                raise ValueError("Bad session state")
+        except (ValueError, TypeError, IndexError, ArithmeticError):
+            # Damaged state: reset the baseline instead of silently never logging again.
+            last, last_duration = Decimal(0), None
         if last_duration is not None:
             if duration is None:
                 return
@@ -484,6 +521,9 @@ def main():
             pass
         return 0
     mode, filename, month, *args = sys.argv[1:]
+    if mode == "--report" and "--by-pr" in args and "--html" in args:
+        print("--by-pr cannot be combined with --html.", file=sys.stderr)
+        return 1
     path = Path(filename)
     if mode == "display":
         cache_dir, now = args

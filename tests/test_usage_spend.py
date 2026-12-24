@@ -265,11 +265,49 @@ class ByPrTests(unittest.TestCase):
         from io import StringIO
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "usage.jsonl"
-            path.write_text('{"timestamp":"2030-03-01","costUSD":2,"branch":"a","session_id":"s1"}\n'
-                            '{"timestamp":"2030-03-01","costUSD":3,"branch":"a","session_id":"s2"}\n'
-                            '{"timestamp":"2030-03-01","costUSD":9,"branch":"none","session_id":"s3"}\n')
+            path.write_text('{"timestamp":"2030-03-01","costUSD":2,"branch":"a","session_id":"s1","project":"mine"}\n'
+                            '{"timestamp":"2030-03-01","costUSD":3,"branch":"a","session_id":"s2","project":"mine"}\n'
+                            '{"timestamp":"2030-03-01","costUSD":9,"branch":"none","session_id":"s3","project":"mine"}\n'
+                            '{"timestamp":"2030-03-01","costUSD":40,"branch":"a","session_id":"s4","project":"other"}\n')
             out = StringIO()
-            with patch.object(usage_spend, "pr_numbers", return_value={"a": 7}), redirect_stdout(out):
+            with patch.object(usage_spend, "pr_numbers", return_value={"a": 7}), \
+                    patch.object(usage_spend, "repo_projects", return_value={"mine"}), redirect_stdout(out):
                 usage_spend.report(path, "2030-03", date(2030, 3, 2), True, True)
             self.assertEqual(json.loads(out.getvalue())["pull_requests"],
                              [{"number": 7, "cost": "5", "sessions": 2}])
+
+    def test_by_pr_with_html_is_rejected(self):
+        with patch.object(sys, "argv", ["usage_spend.py", "--report", "/dev/null", "2030-03", "0", "--by-pr", "--html"]):
+            self.assertEqual(usage_spend.main(), 1)
+
+    def test_reused_branch_maps_to_newest_pr(self):
+        out = '[{"number":9,"headRefName":"x"},{"number":3,"headRefName":"x"}]'
+        with patch.object(usage_spend.subprocess, "run") as run:
+            run.return_value.stdout = out
+            self.assertEqual(usage_spend.pr_numbers(), {"x": 9})
+
+
+class StateAndCheckpointTests(unittest.TestCase):
+    def test_damaged_session_state_is_reset_and_logging_resumes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log, state = Path(directory) / "usage.jsonl", Path(directory) / "state"
+            payload = '{"session_id":"s","cost":{"total_cost_usd":2,"total_duration_ms":10}}'
+            usage_spend.log_usage(log, state, 100, "b", payload)
+            (entry,) = state.iterdir()
+            entry.write_text('["not-a-number", "x"]')
+            payload = payload.replace(':2,', ':3,').replace(':10}', ':20}')
+            usage_spend.log_usage(log, state, 200, "b", payload)
+            self.assertEqual(len(log.read_text().splitlines()), 2)
+            self.assertEqual(json.loads(entry.read_text()), ["3", 20])
+
+    def test_checkpoint_survives_an_hour_and_hashes_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache, path = Path(directory) / "cache", Path(directory) / "usage.jsonl"
+            path.write_text('{"timestamp":"2033-05-01","costUSD":1}\n')
+            usage_spend.totals(path, cache, "2033-05", 100)
+            with path.open("a") as log:
+                log.write('{"timestamp":"2033-05-01","costUSD":2}\n')
+            with patch.object(usage_spend, "scan", wraps=usage_spend.scan) as scanner:
+                found = usage_spend.totals(path, cache, "2033-05", 100 + 7200)
+            self.assertEqual(found[0], 3)
+            self.assertEqual(scanner.call_args_list[0].args[2], len('{"timestamp":"2033-05-01","costUSD":1}\n'))
