@@ -206,7 +206,8 @@ The spend row, guard, and report sum finite, nonnegative numeric costs for
 the current UTC month. ISO timestamps with offsets are converted to UTC.
 Date-only values and timestamps without an offset are interpreted as UTC.
 A malformed final line without a newline is treated as an append in
-progress. Other malformed records, including records over 1 MiB, hide
+progress. Other malformed records, including records over 1 MiB and
+records with a cost but a missing or unparseable timestamp, hide
 monthly spend on the next scan. Dollar amounts use a decimal point regardless
 of locale.
 
@@ -267,6 +268,11 @@ rotation, truncation, UTC month rollover, or an hour. If a writer changes the fi
 the guard retries, keeps a denial confirmed by the scanned records, and asks
 you to retry the tool call if the log remains unstable.
 
+`--doctor` checks the `--budget-guard` commands in `~/.claude/settings.json`
+(a mistyped limit such as `$50` exits 1, which Claude Code treats as
+non-blocking, so the guard would allow every call) and warns when no usage
+log exists and `STATUSLINE_LOG_USAGE` is unset.
+
 A missing or unreadable log or usage helper leaves the decision to Claude Code. The guard
 skips malformed complete lines and reports their count through
 `systemMessage` when it has usable records for the month. Its coverage
@@ -298,6 +304,8 @@ Usage log writers can attach string fields named `project`, `branch`, and
 `model` to each record for spend breakdowns. Existing records count toward
 the totals and appear under **(untagged)** where a field is absent. The
 report skips malformed complete lines and shows their count.
+Add `--json` (`--report 2033-05 --json`) for machine-readable output with
+totals, pace, and per-project, branch, and model breakdowns.
 
 ## Codex Quota (LINE4)
 

@@ -75,7 +75,9 @@ def scan(log, size, offset, month, consume, include_partial=False):
                 try:
                     record_month = utc_month(record.get("timestamp"))
                 except (ValueError, OverflowError):
+                    # A priced record with an unusable timestamp must not vanish silently.
                     record_month = None
+                    malformed += int(complete and record_cost(record) > 0)
                 if record_month == month:
                     consume(record, record_cost(record))
         if not complete:
@@ -145,13 +147,14 @@ def write_json(path, data, durable=False):
             Path(file.name).unlink(missing_ok=True)
 
 
-def guard(path, cache_dir, month, now, limit, project=None, project_limit=None):
+def totals(path, cache_dir, month, now, project=None, stop=None, name="budget-spend", tail=False):
+    """Incremental month total via an append-only checkpoint, or None if the log kept changing."""
     checkpoint_path = None
     try:
         cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         info = cache_dir.lstat()
         if stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700 and info.st_uid == os.geteuid():
-            checkpoint_path = cache_dir / "budget-spend"
+            checkpoint_path = cache_dir / name
     except OSError:
         pass
     checkpoint = read_checkpoint(checkpoint_path, month, now, project)
@@ -182,6 +185,12 @@ def guard(path, cache_dir, month, now, limit, project=None, project_limit=None):
                     offset, malformed = scan(log, before[2], offset, month, add)
                     bad += malformed
 
+                extra = [Decimal(0)]
+                if tail and offset < before[2]:
+                    # Count an unterminated last record for display, but never checkpoint it.
+                    scan(log, before[2], offset, month,
+                         lambda _record, cost: extra.__setitem__(0, extra[0] + cost), include_partial=True)
+
                 after = identity(path.stat())
                 stable = before == after
                 grew = (before[:2] == after[:2] and before[2] < after[2]
@@ -192,18 +201,26 @@ def guard(path, cache_dir, month, now, limit, project=None, project_limit=None):
 
         if stable or grew:
             checkpoint = before, offset, subtotal, bad, count, started, project_total, digest
-            if stable or subtotal >= limit or (project is not None and project_total >= project_limit):
+            if stable or (stop and stop(subtotal, project_total)):
                 if checkpoint_path is not None:
                     try:
                         write_json(checkpoint_path, [before, offset, str(subtotal), bad, count,
                                                      started, month, project, str(project_total), digest])
                     except OSError:
                         pass
-                break
+                return subtotal + extra[0], project_total, bad, count
         else:
             checkpoint = None
-    else:
+    return None
+
+
+def guard(path, cache_dir, month, now, limit, project=None, project_limit=None):
+    found = totals(path, cache_dir, month, now, project,
+                   lambda total, project_total: total >= limit
+                   or (project is not None and project_total >= project_limit))
+    if found is None:
         return deny("Usage log changed during budget checks. Retry the tool call.")
+    subtotal, project_total, bad, count = found
 
     result = {}
     warnings = []
@@ -240,7 +257,7 @@ def month_days(month, today):
     return days, elapsed
 
 
-def report(path, month, today):
+def report(path, month, today, as_json=False):
     groups = {field: defaultdict(Decimal) for field in ("project", "branch", "model")}
     total = Decimal(0)
 
@@ -254,6 +271,15 @@ def report(path, month, today):
     with open_log(path) as log:
         _, bad = scan(log, os.fstat(log.fileno()).st_size, 0, month, add)
     days, elapsed = month_days(month, today)
+    if as_json:
+        print(json.dumps({
+            "month": month, "total": str(total), "skipped": bad,
+            "daily_average": str(total / elapsed) if elapsed else None,
+            "month_end_pace": str(total * days / elapsed) if 0 < elapsed < days else None,
+            **{field: [{"label": label, "cost": str(cost)} for label, cost in
+                       sorted(amounts.items(), key=lambda item: (-item[1], item[0] or ""))]
+               for field, amounts in groups.items()}}))
+        return
     print(f"{month} UTC spend  ${total:.3f}")
     if elapsed:
         print(f"Daily average    ${total / elapsed:.3f}")
@@ -359,6 +385,8 @@ def main():
         return 0
     mode, filename, month, *args = sys.argv[1:]
     path = Path(filename)
+    if mode == "display":
+        cache_dir, now = args
     if mode == "--budget-guard":
         try:
             cache_dir, now, limit, *options = args
@@ -377,23 +405,16 @@ def main():
             return 1
     try:
         if mode == "display":
-            total = Decimal(0)
-
-            def add(_record, cost):
-                nonlocal total
-                total += cost
-
-            with open_log(path) as log:
-                _, bad = scan(log, os.fstat(log.fileno()).st_size, 0, month, add, include_partial=True)
-            if bad:
+            found = totals(path, Path(cache_dir), month, int(now), name="display-spend", tail=True)
+            if found is None or found[2]:
                 return 1
-            print(f"{total:.3f}")
+            print(f"{found[0]:.3f}")
         elif mode == "--budget-guard":
             result = guard(path, Path(cache_dir), month, int(now), limit, project, project_limit)
             if result:
                 print(json.dumps(result))
         else:
-            report(path, month, datetime.fromtimestamp(int(args[0]), timezone.utc).date())
+            report(path, month, datetime.fromtimestamp(int(args[0]), timezone.utc).date(), args[1:] == ["--json"])
     except (OSError, ValueError, OverflowError):
         if mode == "--budget-guard":
             return 0

@@ -156,3 +156,44 @@ class LoggerTests(unittest.TestCase):
                     usage_spend.log_usage(path, cache, 1_900_000_000, "", payload)
             usage_spend.log_usage(path, cache, 1_900_000_000, "", payload)
             self.assertEqual([json.loads(line)["costUSD"] for line in path.read_text().splitlines()], [2])
+
+
+class TimestampAndDisplayTests(unittest.TestCase):
+    def test_priced_records_with_bad_or_missing_timestamp_are_counted_malformed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "cache"
+            path = Path(directory) / "usage.jsonl"
+            path.write_text('{"timestamp":"garbage","costUSD":99}\n{"costUSD":5}\n'
+                            '{"timestamp":"garbage"}\n{"timestamp":"2030-03-01","costUSD":1}\n')
+            found = usage_spend.totals(path, cache, "2030-03", 100, name="display-spend", tail=True)
+            self.assertEqual((found[0], found[2]), (1, 2))  # display hides spend when bad > 0
+            decision = usage_spend.guard(path, cache, "2030-03", 100, Decimal(50))
+            self.assertIn("skipped 2 malformed", decision["systemMessage"])
+
+    def test_display_is_incremental_counts_partial_tail_and_hides_on_malformed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "cache"
+            path = Path(directory) / "usage.jsonl"
+            path.write_text('{"timestamp":"2030-03-01","costUSD":1}\n{"timestamp":"2030-03-01","costUSD":2}')
+            self.assertEqual(usage_spend.totals(path, cache, "2030-03", 100, name="display-spend",
+                                                tail=True)[0], 3)
+            with path.open("a") as log:
+                log.write('\n{"timestamp":"2030-03-02","costUSD":4}\n')
+            scan = usage_spend.scan
+            with patch.object(usage_spend, "scan", side_effect=scan) as scanner:
+                found = usage_spend.totals(path, cache, "2030-03", 100, name="display-spend", tail=True)
+                self.assertEqual(found[0], 7)
+                self.assertEqual(scanner.call_args_list[0].args[2], len(b'{"timestamp":"2030-03-01","costUSD":1}\n'))  # resumed past the first record
+
+    def test_report_json(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "usage.jsonl"
+            path.write_text('{"timestamp":"2030-03-01","costUSD":2,"project":"p"}\n')
+            from datetime import date
+            from io import StringIO
+            from contextlib import redirect_stdout
+            out = StringIO()
+            with redirect_stdout(out):
+                usage_spend.report(path, "2030-03", date(2030, 3, 2), True)
+            data = json.loads(out.getvalue())
+            self.assertEqual((data["total"], data["project"]), ("2", [{"label": "p", "cost": "2"}]))

@@ -14,6 +14,7 @@ for (( links=0; links<40; links++ )); do
 done
 renderer_dir=$(CDPATH='' cd -- "$(dirname -- "$renderer")" && pwd -P)
 USAGE_HELPER="$renderer_dir/usage_spend.py"
+USAGE_FILE="$HOME/.claude/usage.jsonl"
 CODEX_HELPER="$renderer_dir/codex_quota.py"
 [[ -f "$CODEX_HELPER" ]] || CODEX_HELPER="$HOME/.claude/codex_quota.py"
 
@@ -71,6 +72,25 @@ if [ "${1:-}" = --doctor ]; then
     status=1
   fi
 
+  if [[ ! -e "$USAGE_FILE" && "${STATUSLINE_LOG_USAGE:-}" != 1 ]]; then
+    echo 'Usage log: absent and STATUSLINE_LOG_USAGE unset (--budget-guard has nothing to enforce)'
+  fi
+  settings="$HOME/.claude/settings.json"
+  if [[ -f "$settings" ]] && command -v jq >/dev/null; then
+    guard_re='^[0-9]+([.][0-9]{1,3})?([[:space:]]+--project[[:space:]]+.+=[0-9]+([.][0-9]{1,3})?.?)?$'
+    while IFS= read -r guard_cmd; do
+      guard_args=${guard_cmd#*--budget-guard}
+      guard_args=${guard_args#"${guard_args%%[![:space:]]*}"}
+      guard_args=${guard_args%"${guard_args##*[![:space:]]}"}
+      if [[ "$guard_args" =~ $guard_re ]] && [[ "$(jq -n --arg a "${guard_args%%[[:space:]]*}" '$a|tonumber>0' 2>/dev/null)" = true ]]; then
+        echo "Budget guard: ok ($guard_args)"
+      else
+        echo "Budget guard: invalid arguments in settings.json ($guard_args); a bad command allows every tool call"
+        status=1
+      fi
+    done < <(jq -r '[.hooks.PreToolUse[]?.hooks[]?.command? | strings | select(contains("--budget-guard"))][]' "$settings" 2>/dev/null)
+  fi
+
   if [ ! -f "$CODEX_HELPER" ]; then
     echo 'Codex: optional helper absent'
   elif python3 -I -c '
@@ -93,7 +113,9 @@ NOW_EPOCH=$(date +%s)
 
 # ── Monthly spend from ~/.claude/usage.jsonl ─────────────
 sum_monthly_spend() {
-  python3 -I "$USAGE_HELPER" display "$USAGE_FILE" "$THIS_MONTH"
+  local dir=$cache_dir
+  [[ "$dir" = /* ]] || dir=/nonexistent
+  python3 -I "$USAGE_HELPER" display "$USAGE_FILE" "$THIS_MONTH" "$dir" "$NOW_EPOCH"
 }
 
 usage_identity() {
@@ -145,7 +167,6 @@ monthly_spend() (
   printf '%s' "$total"
 )
 
-USAGE_FILE="$HOME/.claude/usage.jsonl"
 
 if [[ "${1:-}" = --budget-guard ]]; then
   if [[ $# != 2 && ( $# != 4 || "$3" != --project ) ]]; then
@@ -161,15 +182,21 @@ if [[ "${1:-}" = --budget-guard ]]; then
 fi
 
 if [[ "${1:-}" = --report ]]; then
-  if [[ $# -gt 2 || ( $# = 2 && ! "$2" =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ ) ]]; then
-    echo 'Usage: --report [YYYY-MM]' >&2
+  shift
+  report_json=()
+  if [[ "${!#:-}" = --json ]]; then
+    report_json=(--json)
+    set -- "${@:1:$#-1}"
+  fi
+  if [[ $# -gt 1 || ( $# = 1 && ! "$1" =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ ) ]]; then
+    echo 'Usage: --report [YYYY-MM] [--json]' >&2
     exit 1
   fi
   if [[ ! -f "$USAGE_HELPER" || ! -r "$USAGE_HELPER" ]]; then
     echo 'Usage helper: missing or unreadable next to renderer' >&2
     exit 1
   fi
-  python3 -I "$USAGE_HELPER" --report "$USAGE_FILE" "${2:-$(date -u +%Y-%m)}" "$NOW_EPOCH" || exit 1
+  python3 -I "$USAGE_HELPER" --report "$USAGE_FILE" "${1:-$(date -u +%Y-%m)}" "$NOW_EPOCH" "${report_json[@]}" || exit 1
   exit 0
 fi
 
