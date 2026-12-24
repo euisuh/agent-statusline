@@ -160,6 +160,24 @@ class RendererTests(unittest.TestCase):
                 self.assertEqual(res.returncode, code, res.stderr)
                 self.assertIn(message, res.stdout + res.stderr)
 
+    def test_doctor_validates_budget_guard_commands_and_warns_without_log(self):
+        renderer = self.terminal.install / "statusline-render.sh"
+        env = dict(GIT_ENV, HOME=str(self.terminal.home), STATUSLINE_TRUSTED_WORKSPACE="")
+        env.pop("STATUSLINE_LOG_USAGE", None)
+        settings = self.terminal.claude / "settings.json"
+        for command, code in (("bash ~/.claude/statusline-render.sh --budget-guard 50", 0),
+                              ("bash ~/.claude/statusline-render.sh --budget-guard 50 --project 'p=20'", 0),
+                              ("bash ~/.claude/statusline-render.sh --budget-guard 50 --project 'x=0'", 1),
+                              ("bash ~/.claude/statusline-render.sh --budget-guard $50", 1),
+                              ("bash ~/.claude/statusline-render.sh --budget-guard 0", 1)):
+            settings.write_text(json.dumps({"hooks": {"PreToolUse": [{"hooks": [{"command": command}]}]}}))
+            with self.subTest(command=command):
+                res = subprocess.run(["bash", str(renderer), "--doctor"], env=env, text=True,
+                                     capture_output=True, timeout=5)
+                self.assertEqual(res.returncode, code, res.stdout)
+                self.assertIn("Usage log: absent", res.stdout)
+                self.assertIn("Budget guard: " + ("ok" if code == 0 else "invalid"), res.stdout)
+
     def test_opt_in_usage_logger_updates_spend_and_records_trusted_branch(self):
         home = self.terminal.home
         subprocess.run(["git", "init", "-q", "-b", "fixture", str(home)], env=GIT_ENV, check=True)
@@ -291,7 +309,8 @@ class RendererTests(unittest.TestCase):
         for renderer in RENDERERS:
             with self.subTest(renderer=renderer.name):
                 lines = self.terminal.render(renderer, {})
-                self.assertNotIn("May", "\n".join(lines))
+                self.assertIn("$?.??? (1 bad lines)", "\n".join(lines))
+                self.assertNotIn("$2.000", "\n".join(lines))
                 self.assertFalse((self.terminal.home / ".cache/agent-statusline/monthly-spend").exists())
 
     def test_utc_month_and_unterminated_usage_record(self):
@@ -304,7 +323,7 @@ class RendererTests(unittest.TestCase):
                     usage = self.terminal.render(renderer, {}, XDG_CACHE_HOME=str(cache),
                                                  TZ="America/Los_Angeles")[2]
                     if total is None:
-                        self.assertNotIn("May", usage)
+                        self.assertIn("$?.??? (1 bad lines)", usage)
                     else:
                         self.assertIn("May", usage)
                         self.assertIn(total, usage)
@@ -407,6 +426,13 @@ class RendererTests(unittest.TestCase):
             self.assertIn("x?", lines[0])
             self.assertLess(len(lines[0]), 600)
 
+    def test_report_flags_in_any_order(self):
+        self.terminal.write_usage(f'{{"timestamp":"{MONTH}-01","costUSD":2}}\n')
+        for args in (("--report", "--json", MONTH), ("--report", MONTH, "--json"), ("--report", "--json"), ("--report", "--html", MONTH)):
+            with self.subTest(args=args):
+                out = self.terminal.usage_command(*args)
+                json.loads(out) if "--json" in args else self.assertIn("<!doctype html>", out)
+
     def test_usage_report_attributes_and_escapes_labels(self):
         self.terminal.write_usage(
             f'{{"timestamp":"{MONTH}-01","costUSD":2,"project":"demo","branch":"main","model":"A"}}\n'
@@ -460,7 +486,7 @@ class RendererTests(unittest.TestCase):
             rf"^4\|{NOW}\|{MONTH}\|5\.000\|{info.st_dev}:{info.st_ino}:{info.st_size}:.+\n$",
         )
         self.assertEqual((cache_dir / "monthly-spend").stat().st_mode & 0o777, 0o600)
-        self.assertEqual(sorted(path.name for path in cache_dir.iterdir()), ["monthly-spend", "monthly-spend.tmp"])
+        self.assertEqual(sorted(path.name for path in cache_dir.iterdir()), ["display-spend", "monthly-spend", "monthly-spend.tmp"])
 
     def test_unsafe_cache_locations_are_bypassed(self):
         home = self.terminal.home
@@ -498,7 +524,9 @@ class RendererTests(unittest.TestCase):
         self.assertIn("$5.000", self.terminal.render(RENDERERS[1], {})[2])
         self.terminal.set_time(NOW + 60)
         for renderer in RENDERERS:
-            self.assertNotIn("May", "\n".join(self.terminal.render(renderer, {})))
+            out = "\n".join(self.terminal.render(renderer, {}))
+            self.assertNotIn("$5.000", out)
+            self.assertIn("$?.???", out)
 
     def test_fractional_first_reset_keeps_later_fields(self):
         payload = {
@@ -764,6 +792,23 @@ def benchmark(samples, max_ms, large_worktree=False, large_usage_log=False):
                     print(f"{renderer.name} cold render exceeded the {max_ms:g} ms budget", file=sys.stderr)
                     exceeded = True
                 usage = fixture.claude / "usage.jsonl"
+                logging_cache = fixture.home / (renderer.stem + "-logging")
+                logging_payload = {"session_id": "bench", "cost": {"total_cost_usd": 0, "total_duration_ms": 0}}
+                fixture.render(renderer, logging_payload, XDG_CACHE_HOME=str(logging_cache),
+                               STATUSLINE_LOG_USAGE="1")
+                logged = []
+                for step in range(1, 4):
+                    logging_payload["cost"].update(total_cost_usd=step, total_duration_ms=step)
+                    started = time.perf_counter()
+                    lines = fixture.render(renderer, logging_payload, XDG_CACHE_HOME=str(logging_cache),
+                                           STATUSLINE_LOG_USAGE="1")
+                    logged.append((time.perf_counter() - started) * 1000)
+                    if f"${12500 + step:.3f}" not in lines[2]:
+                        raise AssertionError(f"Expected logged spend to grow, got {lines[2]!r}")
+                print(f"{renderer.name} logging render with changing cost: max {max(logged):.1f} ms")
+                if max_ms is not None and max(logged) > max_ms:
+                    print(f"{renderer.name} logging render exceeded the {max_ms:g} ms budget", file=sys.stderr)
+                    exceeded = True
                 fixture.usage_command("--budget-guard", "12500", cache=cache_root)
                 started = time.perf_counter()
                 with usage.open("a") as log:

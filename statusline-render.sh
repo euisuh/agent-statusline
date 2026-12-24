@@ -14,6 +14,7 @@ for (( links=0; links<40; links++ )); do
 done
 renderer_dir=$(CDPATH='' cd -- "$(dirname -- "$renderer")" && pwd -P)
 USAGE_HELPER="$renderer_dir/usage_spend.py"
+USAGE_FILE="$HOME/.claude/usage.jsonl"
 CODEX_HELPER="$renderer_dir/codex_quota.py"
 [[ -f "$CODEX_HELPER" ]] || CODEX_HELPER="$HOME/.claude/codex_quota.py"
 
@@ -71,6 +72,39 @@ if [ "${1:-}" = --doctor ]; then
     status=1
   fi
 
+  if [[ ! -e "$USAGE_FILE" && "${STATUSLINE_LOG_USAGE:-}" != 1 ]]; then
+    echo 'Usage log: absent and STATUSLINE_LOG_USAGE unset (--budget-guard has nothing to enforce)'
+  fi
+  if [[ -s "$USAGE_FILE" && -n "$(tail -c1 "$USAGE_FILE" | tr -d '\n')" ]]; then
+    echo 'Usage log: last line is unterminated; the next logged record will repair it as a malformed line'
+  fi
+  settings="$HOME/.claude/settings.json"
+  if [[ -f "$settings" ]] && command -v jq >/dev/null; then
+    guard_project_re='^([^[:space:]]+)[[:space:]]+--project[[:space:]]+(.+)$'
+    while IFS= read -r guard_cmd; do
+      guard_args=${guard_cmd#*--budget-guard}
+      guard_args=${guard_args#"${guard_args%%[![:space:]]*}"}
+      guard_args=${guard_args%"${guard_args##*[![:space:]]}"}
+      guard_check=("$guard_args")
+      if [[ "$guard_args" =~ $guard_project_re ]]; then
+        guard_project=${BASH_REMATCH[2]}
+        guard_project=${guard_project#[\"\']}
+        guard_project=${guard_project%[\"\']}
+        guard_check=("${BASH_REMATCH[1]}" --project "$guard_project")
+      fi
+      # The helper owns the rules, so doctor cannot drift from what the guard accepts.
+      if ! command -v python3 >/dev/null 2>&1; then
+        echo "Budget guard: python3 not found; the guard allows every tool call"
+        status=1
+      elif [[ -f "$USAGE_HELPER" ]] && python3 -I "$USAGE_HELPER" --check-guard-args "${guard_check[@]}" 2>/dev/null; then
+        echo "Budget guard: ok ($guard_args)"
+      else
+        echo "Budget guard: invalid arguments in settings.json ($guard_args); a bad command allows every tool call"
+        status=1
+      fi
+    done < <(jq -r '[.hooks.PreToolUse[]?.hooks[]?.command? | strings | select(contains("--budget-guard"))][]' "$settings" 2>/dev/null)
+  fi
+
   if [ ! -f "$CODEX_HELPER" ]; then
     echo 'Codex: optional helper absent'
   elif python3 -I -c '
@@ -93,7 +127,9 @@ NOW_EPOCH=$(date +%s)
 
 # ── Monthly spend from ~/.claude/usage.jsonl ─────────────
 sum_monthly_spend() {
-  python3 -I "$USAGE_HELPER" display "$USAGE_FILE" "$THIS_MONTH"
+  local dir=$cache_dir
+  [[ "$dir" = /* ]] || dir=/nonexistent
+  python3 -I "$USAGE_HELPER" display "$USAGE_FILE" "$THIS_MONTH" "$dir" "$NOW_EPOCH"
 }
 
 usage_identity() {
@@ -131,7 +167,7 @@ monthly_spend() (
   fi
 
   total=$(sum_monthly_spend) || return 1
-  if [[ -z "$current" || "$current" != "$(usage_identity)" ]]; then
+  if [[ ! "$total" =~ ^[0-9]+[.][0-9]{3}$ || -z "$current" || "$current" != "$(usage_identity)" ]]; then
     printf '%s' "$total"
     return
   fi
@@ -145,7 +181,6 @@ monthly_spend() (
   printf '%s' "$total"
 )
 
-USAGE_FILE="$HOME/.claude/usage.jsonl"
 
 if [[ "${1:-}" = --budget-guard ]]; then
   if [[ $# != 2 && ( $# != 4 || "$3" != --project ) ]]; then
@@ -161,15 +196,25 @@ if [[ "${1:-}" = --budget-guard ]]; then
 fi
 
 if [[ "${1:-}" = --report ]]; then
-  if [[ $# -gt 2 || ( $# = 2 && ! "$2" =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ ) ]]; then
-    echo 'Usage: --report [YYYY-MM]' >&2
+  shift
+  report_flags=()
+  report_month=()
+  for arg in "$@"; do
+    case $arg in
+      --json|--by-pr|--html) report_flags+=("$arg") ;;
+      *) report_month+=("$arg") ;;
+    esac
+  done
+  set -- ${report_month[@]+"${report_month[@]}"}
+  if [[ $# -gt 1 || ( $# = 1 && ! "$1" =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ ) ]]; then
+    echo 'Usage: --report [YYYY-MM] [--by-pr] [--json] [--html]' >&2
     exit 1
   fi
   if [[ ! -f "$USAGE_HELPER" || ! -r "$USAGE_HELPER" ]]; then
     echo 'Usage helper: missing or unreadable next to renderer' >&2
     exit 1
   fi
-  python3 -I "$USAGE_HELPER" --report "$USAGE_FILE" "${2:-$(date -u +%Y-%m)}" "$NOW_EPOCH" || exit 1
+  python3 -I "$USAGE_HELPER" --report "$USAGE_FILE" "${1:-$(date -u +%Y-%m)}" "$NOW_EPOCH" "${report_flags[@]}" || exit 1
   exit 0
 fi
 
@@ -642,7 +687,9 @@ MONTHLY_FIELD=""
 if [ -f "$USAGE_FILE" ]; then
   THIS_MONTH=$(date -u +%Y-%m)
   MONTHLY_COST=$(monthly_spend 2>/dev/null)
-  if [[ "$MONTHLY_COST" =~ ^[0-9]+[.][0-9]{3}$ ]] && [ "$MONTHLY_COST" != "0.000" ]; then
+  if [[ "$MONTHLY_COST" =~ ^\?\.\?\?\?:([0-9]+)$ ]]; then
+    MONTHLY_FIELD="${SEP}${GRAY}$(LC_ALL=C date -u +%b) ${RESET}${RED}${MONTH_ICON}\$?.??? (${BASH_REMATCH[1]} bad lines)${RESET}"
+  elif [[ "$MONTHLY_COST" =~ ^[0-9]+[.][0-9]{3}$ ]] && [ "$MONTHLY_COST" != "0.000" ]; then
     MONTHLY_INT="${MONTHLY_COST%%.*}"
     if   [[ ${#MONTHLY_INT} -gt 2 || "$MONTHLY_INT" -ge 50 ]]; then MONTHLY_COLOR="$RED"
     elif [[ "$MONTHLY_INT" -ge 20 ]]; then MONTHLY_COLOR="$YELLOW"

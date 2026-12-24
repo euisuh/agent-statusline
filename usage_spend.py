@@ -2,6 +2,7 @@
 import calendar
 import fcntl
 import hashlib
+import html
 from collections import defaultdict
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -10,7 +11,9 @@ import os
 import re
 from pathlib import Path
 import stat
+import subprocess
 import sys
+import re
 import tempfile
 import time
 
@@ -25,6 +28,8 @@ def utc_month(timestamp):
         return date.fromisoformat(timestamp).isoformat()[:7]
     if timestamp.endswith("Z"):
         timestamp = timestamp[:-1] + "+00:00"
+    # Python 3.8-3.10 fromisoformat only accepts 3 or 6 fractional digits.
+    timestamp = re.sub(r"\.(\d{1,6})\d*", lambda m: "." + m.group(1).ljust(6, "0"), timestamp, count=1)
     value = datetime.fromisoformat(timestamp)
     if value.tzinfo is not None:
         value = value.astimezone(timezone.utc)
@@ -45,6 +50,18 @@ def scan(log, size, offset, month, consume, include_partial=False):
     """Process a fixed byte range and return its last complete line offset."""
     log.seek(offset)
     malformed = 0
+    # A bad line has no month of its own: charge it to the nearest valid record's month,
+    # so an old bad line cannot blank later months. Unresolved ones count (conservative).
+    pending = 0
+    last_month = None
+
+    def bad(count):
+        nonlocal pending, malformed
+        if last_month is None:
+            pending += count
+        elif last_month == month:
+            malformed += count
+
     while offset < size:
         line = log.readline(min(size - offset, MAX_RECORD + 1))
         if not line:
@@ -59,7 +76,7 @@ def scan(log, size, offset, month, consume, include_partial=False):
             if not line.endswith(b"\n"):
                 break
             offset = end
-            malformed += 1
+            bad(1)
             continue
         complete = line.endswith(b"\n")
         if not complete and not include_partial:
@@ -70,18 +87,24 @@ def scan(log, size, offset, month, consume, include_partial=False):
                 if not isinstance(record, dict):
                     raise ValueError("Expected an object")
             except (ValueError, ArithmeticError, RecursionError):
-                malformed += int(complete)
+                bad(int(complete))
             else:
                 try:
                     record_month = utc_month(record.get("timestamp"))
                 except (ValueError, OverflowError):
+                    # A priced record with an unusable timestamp must not vanish silently.
                     record_month = None
+                    bad(int(complete and record_cost(record) > 0))
+                if record_month is not None:
+                    last_month = record_month
+                    malformed += pending * (record_month == month)
+                    pending = 0
                 if record_month == month:
                     consume(record, record_cost(record))
         if not complete:
             break
         offset += len(line)
-    return offset, malformed
+    return offset, malformed + pending
 
 
 def open_log(path):
@@ -97,16 +120,21 @@ def identity(info):
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
 
 
-def prefix_digest(log, size):
-    log.seek(0)
-    digest = hashlib.sha256()
+def hash_range(log, digest, start, end):
+    """Feed bytes [start, end) into a hashlib object and return it."""
+    log.seek(start)
+    size = end - start
     while size:
         chunk = log.read(min(size, MAX_RECORD))
         if not chunk:
             raise OSError("Usage log shrank during scan")
         digest.update(chunk)
         size -= len(chunk)
-    return digest.hexdigest()
+    return digest
+
+
+def prefix_digest(log, size):
+    return hash_range(log, hashlib.sha256(), 0, size).hexdigest()
 
 
 def read_checkpoint(path, month, now, project):
@@ -120,7 +148,7 @@ def read_checkpoint(path, month, now, project):
         mark, offset, cost, bad, count, started, cached_month, label, project_cost, digest = data
         subtotal = Decimal(cost)
         project_total = Decimal(project_cost)
-        if (label == project and cached_month == month and 0 <= now - started < 3600
+        if (label == project and cached_month == month
                 and len(mark) == 5 and all(type(value) is int for value in mark)
                 and type(offset) is int and 0 <= offset <= mark[2]
                 and type(bad) is int and bad >= 0 and type(count) is int and count >= 0
@@ -145,13 +173,14 @@ def write_json(path, data, durable=False):
             Path(file.name).unlink(missing_ok=True)
 
 
-def guard(path, cache_dir, month, now, limit, project=None, project_limit=None):
+def totals(path, cache_dir, month, now, project=None, stop=None, name="budget-spend", tail=False):
+    """Incremental month total via an append-only checkpoint, or None if the log kept changing."""
     checkpoint_path = None
     try:
         cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         info = cache_dir.lstat()
         if stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700 and info.st_uid == os.geteuid():
-            checkpoint_path = cache_dir / "budget-spend"
+            checkpoint_path = cache_dir / name
     except OSError:
         pass
     checkpoint = read_checkpoint(checkpoint_path, month, now, project)
@@ -160,9 +189,12 @@ def guard(path, cache_dir, month, now, limit, project=None, project_limit=None):
             before = identity(os.fstat(log.fileno()))
             unchanged = checkpoint and checkpoint[0] == before
             try:
-                append_only = (checkpoint and checkpoint[0][:2] == before[:2]
-                               and checkpoint[0][2] < before[2]
-                               and prefix_digest(log, checkpoint[0][2]) == checkpoint[-1])
+                # One hashing pass: verify the old prefix, then keep hashing the appended bytes.
+                running = None
+                if checkpoint and not unchanged and checkpoint[0][:2] == before[:2] \
+                        and checkpoint[0][2] < before[2]:
+                    running = hash_range(log, hashlib.sha256(), 0, checkpoint[0][2])
+                append_only = running is not None and running.hexdigest() == checkpoint[-1]
                 if unchanged or append_only:
                     _, offset, subtotal, bad, count, started, project_total, digest = checkpoint
                 else:
@@ -178,9 +210,16 @@ def guard(path, cache_dir, month, now, limit, project=None, project_limit=None):
                         project_total += cost
 
                 if not unchanged:
-                    digest = prefix_digest(log, before[2])
+                    digest = (hash_range(log, running, checkpoint[0][2], before[2]) if append_only
+                              else hash_range(log, hashlib.sha256(), 0, before[2])).hexdigest()
                     offset, malformed = scan(log, before[2], offset, month, add)
                     bad += malformed
+
+                extra = [Decimal(0)]
+                if tail and offset < before[2]:
+                    # Count an unterminated last record for display, but never checkpoint it.
+                    scan(log, before[2], offset, month,
+                         lambda _record, cost: extra.__setitem__(0, extra[0] + cost), include_partial=True)
 
                 after = identity(path.stat())
                 stable = before == after
@@ -192,18 +231,26 @@ def guard(path, cache_dir, month, now, limit, project=None, project_limit=None):
 
         if stable or grew:
             checkpoint = before, offset, subtotal, bad, count, started, project_total, digest
-            if stable or subtotal >= limit or (project is not None and project_total >= project_limit):
+            if stable or (stop and stop(subtotal, project_total)):
                 if checkpoint_path is not None:
                     try:
                         write_json(checkpoint_path, [before, offset, str(subtotal), bad, count,
                                                      started, month, project, str(project_total), digest])
                     except OSError:
                         pass
-                break
+                return subtotal + extra[0], project_total, bad, count
         else:
             checkpoint = None
-    else:
+    return None
+
+
+def guard(path, cache_dir, month, now, limit, project=None, project_limit=None):
+    found = totals(path, cache_dir, month, now, project,
+                   lambda total, project_total: total >= limit
+                   or (project is not None and project_total >= project_limit))
+    if found is None:
         return deny("Usage log changed during budget checks. Retry the tool call.")
+    subtotal, project_total, bad, count = found
 
     result = {}
     warnings = []
@@ -240,13 +287,63 @@ def month_days(month, today):
     return days, elapsed
 
 
-def report(path, month, today):
+def pr_numbers():
+    """Map branch name to PR number using gh; empty when gh is missing or fails."""
+    try:
+        out = subprocess.run(["gh", "pr", "list", "--state", "all", "--limit", "500",
+                              "--json", "number,headRefName"],
+                             capture_output=True, text=True, timeout=20, check=True).stdout
+        numbers = {}
+        for pr in reversed(json.loads(out)):  # gh lists newest first; a reused branch keeps its newest PR
+            numbers[pr["headRefName"]] = pr["number"]
+        return numbers
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def repo_projects():
+    """Logged project labels that belong to the current repo: main checkout and worktree basenames."""
+    try:
+        out = subprocess.run(["git", "worktree", "list", "--porcelain"], capture_output=True,
+                             text=True, timeout=10, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return {os.path.basename(line[9:].rstrip("/")) for line in out.splitlines()
+            if line.startswith("worktree ")}
+
+
+def html_report(data):
+    esc = html.escape
+    rows = "".join(
+        f"<h2>{esc(field.capitalize())}</h2><table>" + "".join(
+            f"<tr><td>{esc(r['label'] or '(untagged)')}</td><td class=n>${Decimal(r['cost']):.3f}</td></tr>"
+            for r in data[field]) + "</table>" for field in ("project", "branch", "model") if data[field])
+    pace = f"<p>Month-end pace ${Decimal(data['month_end_pace']):.3f}</p>" if data["month_end_pace"] else ""
+    skipped = f"<p>Skipped {data['skipped']} malformed line(s).</p>" if data["skipped"] else ""
+    return ("<!doctype html><meta charset=utf-8><title>Spend " + esc(data["month"]) + "</title>"
+            "<style>body{font:16px system-ui;max-width:40em;margin:2em auto;padding:0 1em}"
+            "td{padding:.2em 1em .2em 0}.n{text-align:right;font-variant-numeric:tabular-nums}</style>"
+            f"<h1>{esc(data['month'])} UTC spend ${Decimal(data['total']):.3f}</h1>{pace}{rows}{skipped}")
+
+
+def report(path, month, today, as_json=False, by_pr=False, as_html=False):
     groups = {field: defaultdict(Decimal) for field in ("project", "branch", "model")}
     total = Decimal(0)
+    pr_cost = defaultdict(Decimal)
+    pr_sessions = defaultdict(set)
+    mine = repo_projects() if by_pr else set()
+    if by_pr and not mine:
+        print("Warning: not in a git repo; --by-pr cannot filter by project.", file=sys.stderr)
 
     def add(record, cost):
         nonlocal total
         total += cost
+        branch, label = record.get("branch"), record.get("project")
+        # Same branch names recur across projects: count only this repo's records.
+        if (by_pr and isinstance(branch, str)
+                and (not mine or (isinstance(label, str) and label[:160] in mine))):
+            pr_cost[branch[:160]] += cost
+            pr_sessions[branch[:160]].add(record.get("session_id"))
         for field, amounts in groups.items():
             label = record.get(field)
             amounts[label[:160] if isinstance(label, str) and label else None] += cost
@@ -254,6 +351,34 @@ def report(path, month, today):
     with open_log(path) as log:
         _, bad = scan(log, os.fstat(log.fileno()).st_size, 0, month, add)
     days, elapsed = month_days(month, today)
+    if by_pr:
+        numbers = pr_numbers()
+        prs = defaultdict(lambda: [Decimal(0), set()])
+        for branch, cost in pr_cost.items():
+            if branch in numbers:
+                prs[numbers[branch]][0] += cost
+                prs[numbers[branch]][1] |= pr_sessions[branch]
+        rows = sorted(prs.items(), key=lambda item: (-item[1][0], item[0]))
+        if as_json:
+            print(json.dumps({"month": month, "pull_requests": [
+                {"number": n, "cost": str(c), "sessions": len(ids)} for n, (c, ids) in rows]}))
+        else:
+            print(f"{month} UTC spend per pull request")
+            for number, (cost, ids) in rows:
+                print(f"  ${cost:.3f}  #{number}  ({len(ids)} session(s))")
+            if not rows:
+                print("  No logged branches match a pull request (is gh installed and signed in?).")
+        return
+    if as_json or as_html:
+        data = ({
+            "month": month, "total": str(total), "skipped": bad,
+            "daily_average": str(total / elapsed) if elapsed else None,
+            "month_end_pace": str(total * days / elapsed) if 0 < elapsed < days else None,
+            **{field: [{"label": label, "cost": str(cost)} for label, cost in
+                       sorted(amounts.items(), key=lambda item: (-item[1], item[0] or ""))]
+               for field, amounts in groups.items()}})
+        print(json.dumps(data) if as_json else html_report(data))
+        return
     print(f"{month} UTC spend  ${total:.3f}")
     if elapsed:
         print(f"Daily average    ${total / elapsed:.3f}")
@@ -291,8 +416,7 @@ def log_usage(path, state_dir, now, branch, payload):
             return
         fcntl.flock(append, fcntl.LOCK_EX)
         size = os.fstat(append).st_size
-        if size and os.pread(append, 1, size - 1) != b"\n":
-            return
+        repair = b"\n" if size and os.pread(append, 1, size - 1) != b"\n" else b""
 
         cutoff = time.time() - 30 * 86400
         with os.scandir(state_dir) as entries:
@@ -310,9 +434,26 @@ def log_usage(path, state_dir, now, branch, payload):
             previous = json.loads(raw) if raw.startswith("[") else [raw.strip() or "0", None]
         except FileNotFoundError:
             pass
-        last, last_duration = Decimal(previous[0]), previous[1]
+        try:
+            last, last_duration = Decimal(previous[0]), previous[1]
+            if not last.is_finite() or last < 0 or (last_duration is not None
+                                                    and (type(last_duration) is not int or last_duration < 0)):
+                raise ValueError("Bad session state")
+        except (ValueError, TypeError, IndexError, ArithmeticError):
+            # Damaged state: reset the baseline instead of silently never logging again.
+            last, last_duration = Decimal(0), None
         if last_duration is not None:
-            if duration is None or duration < last_duration or (duration == last_duration and cost < last):
+            if duration is None:
+                return
+            # ponytail: a drop to under half of both counters means a resumed session reset them
+            # (new baseline); a smaller drop is an out-of-order snapshot. Raise the cutoff if resets
+            # that restart above half are lost.
+            reset = duration < last_duration / 2 and cost < last / 2
+            if not reset and (duration < last_duration or (duration == last_duration and cost < last)):
+                return
+            if not reset and cost < last:
+                # Moderate cost drop with rising duration: new baseline, nothing to log.
+                write_json(state, [str(cost), duration])
                 return
         delta = Decimal(cost) - (last if last <= cost else 0)
         state_data = [str(cost), duration]
@@ -331,6 +472,8 @@ def log_usage(path, state_dir, now, branch, payload):
         line = (json.dumps(record)[:-1] + f', "costUSD": {delta}}}\n').encode()
         if len(line) > MAX_RECORD:
             return
+        # An unterminated fragment becomes one counted malformed line instead of blocking logging.
+        line = repair + line
         # Persist the baseline first so a killed renderer cannot count the same delta twice.
         write_json(state, state_data, durable=True)
         try:
@@ -350,7 +493,27 @@ def budget_limit(value):
     return Decimal(value)
 
 
+def parse_guard_args(args):
+    limit, *options = args
+    limit = budget_limit(limit)
+    project = project_limit = None
+    if options:
+        flag, assignment = options
+        project, separator, amount = assignment.rpartition("=")
+        if (flag != "--project" or not separator or not project.strip()
+                or len(project) > 160 or not project.isprintable()):
+            raise ValueError("Expected a project label")
+        project_limit = budget_limit(amount)
+    return limit, project, project_limit
+
+
 def main():
+    if sys.argv[1] == "--check-guard-args":
+        try:
+            parse_guard_args(sys.argv[2:])
+        except ValueError:
+            return 1
+        return 0
     if sys.argv[1] == "log":
         try:
             log_usage(Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4]), sys.argv[5], sys.stdin.read())
@@ -358,42 +521,33 @@ def main():
             pass
         return 0
     mode, filename, month, *args = sys.argv[1:]
+    if mode == "--report" and "--by-pr" in args and "--html" in args:
+        print("--by-pr cannot be combined with --html.", file=sys.stderr)
+        return 1
     path = Path(filename)
+    if mode == "display":
+        cache_dir, now = args
     if mode == "--budget-guard":
         try:
-            cache_dir, now, limit, *options = args
-            limit = budget_limit(limit)
-            project = project_limit = None
-            if options:
-                flag, assignment = options
-                project, separator, amount = assignment.rpartition("=")
-                if (flag != "--project" or not separator or not project.strip()
-                        or len(project) > 160 or not project.isprintable()):
-                    raise ValueError("Expected a project label")
-                project_limit = budget_limit(amount)
+            cache_dir, now, *guard_args = args
+            limit, project, project_limit = parse_guard_args(guard_args)
         except ValueError:
             print("Usage: --budget-guard POSITIVE_USD_LIMIT [--project NAME=POSITIVE_USD_LIMIT]",
                   file=sys.stderr)
             return 1
     try:
         if mode == "display":
-            total = Decimal(0)
-
-            def add(_record, cost):
-                nonlocal total
-                total += cost
-
-            with open_log(path) as log:
-                _, bad = scan(log, os.fstat(log.fileno()).st_size, 0, month, add, include_partial=True)
-            if bad:
+            found = totals(path, Path(cache_dir), month, int(now), name="display-spend", tail=True)
+            if found is None:
                 return 1
-            print(f"{total:.3f}")
+            print(f"?.???:{found[2]}" if found[2] else f"{found[0]:.3f}")
         elif mode == "--budget-guard":
             result = guard(path, Path(cache_dir), month, int(now), limit, project, project_limit)
             if result:
                 print(json.dumps(result))
         else:
-            report(path, month, datetime.fromtimestamp(int(args[0]), timezone.utc).date())
+            report(path, month, datetime.fromtimestamp(int(args[0]), timezone.utc).date(),
+                   "--json" in args[1:], "--by-pr" in args[1:], "--html" in args[1:])
     except (OSError, ValueError, OverflowError):
         if mode == "--budget-guard":
             return 0
