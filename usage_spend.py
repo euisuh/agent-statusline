@@ -10,6 +10,7 @@ import os
 import re
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -257,13 +258,28 @@ def month_days(month, today):
     return days, elapsed
 
 
-def report(path, month, today, as_json=False):
+def pr_numbers():
+    """Map branch name to PR number using gh; empty when gh is missing or fails."""
+    try:
+        out = subprocess.run(["gh", "pr", "list", "--state", "all", "--limit", "500",
+                              "--json", "number,headRefName"],
+                             capture_output=True, text=True, timeout=20, check=True).stdout
+        return {pr["headRefName"]: pr["number"] for pr in json.loads(out)}
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def report(path, month, today, as_json=False, by_pr=False):
     groups = {field: defaultdict(Decimal) for field in ("project", "branch", "model")}
     total = Decimal(0)
+    pr_sessions = defaultdict(set)
 
     def add(record, cost):
         nonlocal total
         total += cost
+        branch = record.get("branch")
+        if by_pr and isinstance(branch, str):
+            pr_sessions[branch[:160]].add(record.get("session_id"))
         for field, amounts in groups.items():
             label = record.get(field)
             amounts[label[:160] if isinstance(label, str) and label else None] += cost
@@ -271,6 +287,24 @@ def report(path, month, today, as_json=False):
     with open_log(path) as log:
         _, bad = scan(log, os.fstat(log.fileno()).st_size, 0, month, add)
     days, elapsed = month_days(month, today)
+    if by_pr:
+        numbers = pr_numbers()
+        prs = defaultdict(lambda: [Decimal(0), set()])
+        for branch, cost in groups["branch"].items():
+            if branch in numbers:
+                prs[numbers[branch]][0] += cost
+                prs[numbers[branch]][1] |= pr_sessions[branch]
+        rows = sorted(prs.items(), key=lambda item: (-item[1][0], item[0]))
+        if as_json:
+            print(json.dumps({"month": month, "pull_requests": [
+                {"number": n, "cost": str(c), "sessions": len(ids)} for n, (c, ids) in rows]}))
+        else:
+            print(f"{month} UTC spend per pull request")
+            for number, (cost, ids) in rows:
+                print(f"  ${cost:.3f}  #{number}  ({len(ids)} session(s))")
+            if not rows:
+                print("  No logged branches match a pull request (is gh installed and signed in?).")
+        return
     if as_json:
         print(json.dumps({
             "month": month, "total": str(total), "skipped": bad,
@@ -317,8 +351,7 @@ def log_usage(path, state_dir, now, branch, payload):
             return
         fcntl.flock(append, fcntl.LOCK_EX)
         size = os.fstat(append).st_size
-        if size and os.pread(append, 1, size - 1) != b"\n":
-            return
+        repair = b"\n" if size and os.pread(append, 1, size - 1) != b"\n" else b""
 
         cutoff = time.time() - 30 * 86400
         with os.scandir(state_dir) as entries:
@@ -338,7 +371,13 @@ def log_usage(path, state_dir, now, branch, payload):
             pass
         last, last_duration = Decimal(previous[0]), previous[1]
         if last_duration is not None:
-            if duration is None or duration < last_duration or (duration == last_duration and cost < last):
+            if duration is None:
+                return
+            # ponytail: a drop to under half of both counters means a resumed session reset them
+            # (new baseline); a smaller drop is an out-of-order snapshot. Raise the cutoff if resets
+            # that restart above half are lost.
+            reset = duration < last_duration / 2 and cost < last / 2
+            if not reset and (duration < last_duration or (duration == last_duration and cost < last)):
                 return
         delta = Decimal(cost) - (last if last <= cost else 0)
         state_data = [str(cost), duration]
@@ -357,6 +396,8 @@ def log_usage(path, state_dir, now, branch, payload):
         line = (json.dumps(record)[:-1] + f', "costUSD": {delta}}}\n').encode()
         if len(line) > MAX_RECORD:
             return
+        # An unterminated fragment becomes one counted malformed line instead of blocking logging.
+        line = repair + line
         # Persist the baseline first so a killed renderer cannot count the same delta twice.
         write_json(state, state_data, durable=True)
         try:
@@ -376,7 +417,27 @@ def budget_limit(value):
     return Decimal(value)
 
 
+def parse_guard_args(args):
+    limit, *options = args
+    limit = budget_limit(limit)
+    project = project_limit = None
+    if options:
+        flag, assignment = options
+        project, separator, amount = assignment.rpartition("=")
+        if (flag != "--project" or not separator or not project.strip()
+                or len(project) > 160 or not project.isprintable()):
+            raise ValueError("Expected a project label")
+        project_limit = budget_limit(amount)
+    return limit, project, project_limit
+
+
 def main():
+    if sys.argv[1] == "--check-guard-args":
+        try:
+            parse_guard_args(sys.argv[2:])
+        except ValueError:
+            return 1
+        return 0
     if sys.argv[1] == "log":
         try:
             log_usage(Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4]), sys.argv[5], sys.stdin.read())
@@ -389,16 +450,8 @@ def main():
         cache_dir, now = args
     if mode == "--budget-guard":
         try:
-            cache_dir, now, limit, *options = args
-            limit = budget_limit(limit)
-            project = project_limit = None
-            if options:
-                flag, assignment = options
-                project, separator, amount = assignment.rpartition("=")
-                if (flag != "--project" or not separator or not project.strip()
-                        or len(project) > 160 or not project.isprintable()):
-                    raise ValueError("Expected a project label")
-                project_limit = budget_limit(amount)
+            cache_dir, now, *guard_args = args
+            limit, project, project_limit = parse_guard_args(guard_args)
         except ValueError:
             print("Usage: --budget-guard POSITIVE_USD_LIMIT [--project NAME=POSITIVE_USD_LIMIT]",
                   file=sys.stderr)
@@ -406,15 +459,16 @@ def main():
     try:
         if mode == "display":
             found = totals(path, Path(cache_dir), month, int(now), name="display-spend", tail=True)
-            if found is None or found[2]:
+            if found is None:
                 return 1
-            print(f"{found[0]:.3f}")
+            print(f"?.???:{found[2]}" if found[2] else f"{found[0]:.3f}")
         elif mode == "--budget-guard":
             result = guard(path, Path(cache_dir), month, int(now), limit, project, project_limit)
             if result:
                 print(json.dumps(result))
         else:
-            report(path, month, datetime.fromtimestamp(int(args[0]), timezone.utc).date(), args[1:] == ["--json"])
+            report(path, month, datetime.fromtimestamp(int(args[0]), timezone.utc).date(),
+                   "--json" in args[1:], "--by-pr" in args[1:])
     except (OSError, ValueError, OverflowError):
         if mode == "--budget-guard":
             return 0

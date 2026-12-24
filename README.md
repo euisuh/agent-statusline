@@ -207,15 +207,17 @@ the current UTC month. ISO timestamps with offsets are converted to UTC.
 Date-only values and timestamps without an offset are interpreted as UTC.
 A malformed final line without a newline is treated as an append in
 progress. Other malformed records, including records over 1 MiB and
-records with a cost but a missing or unparseable timestamp, hide
-monthly spend on the next scan. Dollar amounts use a decimal point regardless
+records with a cost but a missing or unparseable timestamp, replace
+the monthly total with `$?.??? (N bad lines)` on the next scan. Dollar amounts use a decimal point regardless
 of locale.
 
-The built-in logger leaves an unterminated log untouched so an in-progress
-or interrupted record cannot corrupt the next entry. Complete or repair the
-last line before logging resumes. It uses Claude's elapsed session duration
-to discard out-of-order snapshots. Older payloads without duration retain
-the counter-reset behavior. Session state expires after 30 days of
+If the log ends without a newline, the built-in logger writes one before its
+next record, so the fragment becomes one counted malformed line and logging
+continues. It uses Claude's elapsed session duration to discard out-of-order
+snapshots. When both duration and cost fall below half of the stored values
+(a resumed session reusing its `session_id`), it treats them as a counter
+reset and logs the new spend. Older payloads without duration retain the
+counter-reset behavior. Session state expires after 30 days of
 inactivity. An interruption after saving state can omit one delta.
 
 Both variants share a monthly spend cache. The renderer checks the log's
@@ -271,7 +273,8 @@ you to retry the tool call if the log remains unstable.
 `--doctor` checks the `--budget-guard` commands in `~/.claude/settings.json`
 (a mistyped limit such as `$50` exits 1, which Claude Code treats as
 non-blocking, so the guard would allow every call) and warns when no usage
-log exists and `STATUSLINE_LOG_USAGE` is unset.
+log exists and `STATUSLINE_LOG_USAGE` is unset. It validates guard
+arguments with the same helper the guard uses, and flags an unterminated log.
 
 A missing or unreadable log or usage helper leaves the decision to Claude Code. The guard
 skips malformed complete lines and reports their count through
@@ -304,6 +307,10 @@ Usage log writers can attach string fields named `project`, `branch`, and
 `model` to each record for spend breakdowns. Existing records count toward
 the totals and appear under **(untagged)** where a field is absent. The
 report skips malformed complete lines and shows their count.
+Add `--by-pr` (`--report 2033-05 --by-pr`) to match logged branches to pull
+requests with `gh pr list` and print cost and session count per PR. Branches
+with no PR are omitted; it needs `gh` signed in.
+
 Add `--json` (`--report 2033-05 --json`) for machine-readable output with
 totals, pace, and per-project, branch, and model breakdowns.
 

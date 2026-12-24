@@ -122,10 +122,7 @@ class LoggerTests(unittest.TestCase):
             cache = Path(directory) / "cache"
             path = Path(directory) / "usage.jsonl"
             original = b'{"timestamp":"2030-03-17","costUSD":1}'
-            path.write_bytes(original)
             payload = '{"session_id":"a","cost":{"total_cost_usd":2}}'
-            usage_spend.log_usage(path, cache, 1_900_000_000, "", payload)
-            self.assertEqual(path.read_bytes(), original)
             path.write_bytes(original + b"\n")
             write = os.write
             with patch.object(os, "write", side_effect=lambda fd, line: write(fd, line[:4])):
@@ -139,6 +136,39 @@ class LoggerTests(unittest.TestCase):
             self.assertFalse(expired.exists())
             self.assertEqual([json.loads(line)["costUSD"] for line in path.read_text().splitlines()], [1, 2])
 
+
+    def test_unterminated_tail_is_repaired_and_counted_malformed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "cache"
+            path = Path(directory) / "usage.jsonl"
+            path.write_bytes(b'{"partial')
+            usage_spend.log_usage(path, cache, 1_900_000_000, "",
+                                  '{"session_id":"a","cost":{"total_cost_usd":9}}')
+            lines = path.read_bytes().split(b"\n")
+            self.assertEqual((lines[0], json.loads(lines[1])["costUSD"], lines[2]), (b'{"partial', 9, b""))
+            found = usage_spend.totals(path, cache, "2030-03", 100, name="display-spend", tail=True)
+            self.assertEqual(found[2], 1)
+
+    def test_resumed_session_counter_reset_is_logged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "cache"
+            path = Path(directory) / "usage.jsonl"
+            for cost, duration in ((5, 100000), (6, 200000), (1, 5000), (2, 9000), (3, 150000)):
+                usage_spend.log_usage(path, cache, 1_900_000_000, "", json.dumps(
+                    {"session_id": "a", "cost": {"total_cost_usd": cost, "total_duration_ms": duration}}))
+            self.assertEqual(sum(json.loads(line)["costUSD"] for line in path.read_text().splitlines()), 9)
+
+    def test_guard_args_use_budget_rules(self):
+        for args, ok in ((["50"], True), (["50", "--project", "x=20"], True),
+                         (["50", "--project", "x=0"], False), (["50", "--project", "x=1234567890123"], False),
+                         (["$50"], False), (["50", "foo"], False)):
+            with self.subTest(args=args):
+                try:
+                    usage_spend.parse_guard_args(args)
+                except ValueError:
+                    self.assertFalse(ok)
+                else:
+                    self.assertTrue(ok)
 
     def test_interruption_after_append_does_not_repeat_delta(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -197,3 +227,20 @@ class TimestampAndDisplayTests(unittest.TestCase):
                 usage_spend.report(path, "2030-03", date(2030, 3, 2), True)
             data = json.loads(out.getvalue())
             self.assertEqual((data["total"], data["project"]), ("2", [{"label": "p", "cost": "2"}]))
+
+
+class ByPrTests(unittest.TestCase):
+    def test_report_groups_cost_by_pr(self):
+        from contextlib import redirect_stdout
+        from datetime import date
+        from io import StringIO
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "usage.jsonl"
+            path.write_text('{"timestamp":"2030-03-01","costUSD":2,"branch":"a","session_id":"s1"}\n'
+                            '{"timestamp":"2030-03-01","costUSD":3,"branch":"a","session_id":"s2"}\n'
+                            '{"timestamp":"2030-03-01","costUSD":9,"branch":"none","session_id":"s3"}\n')
+            out = StringIO()
+            with patch.object(usage_spend, "pr_numbers", return_value={"a": 7}), redirect_stdout(out):
+                usage_spend.report(path, "2030-03", date(2030, 3, 2), True, True)
+            self.assertEqual(json.loads(out.getvalue())["pull_requests"],
+                             [{"number": 7, "cost": "5", "sessions": 2}])

@@ -167,6 +167,7 @@ class RendererTests(unittest.TestCase):
         settings = self.terminal.claude / "settings.json"
         for command, code in (("bash ~/.claude/statusline-render.sh --budget-guard 50", 0),
                               ("bash ~/.claude/statusline-render.sh --budget-guard 50 --project 'p=20'", 0),
+                              ("bash ~/.claude/statusline-render.sh --budget-guard 50 --project 'x=0'", 1),
                               ("bash ~/.claude/statusline-render.sh --budget-guard $50", 1),
                               ("bash ~/.claude/statusline-render.sh --budget-guard 0", 1)):
             settings.write_text(json.dumps({"hooks": {"PreToolUse": [{"hooks": [{"command": command}]}]}}))
@@ -308,7 +309,8 @@ class RendererTests(unittest.TestCase):
         for renderer in RENDERERS:
             with self.subTest(renderer=renderer.name):
                 lines = self.terminal.render(renderer, {})
-                self.assertNotIn("May", "\n".join(lines))
+                self.assertIn("$?.??? (1 bad lines)", "\n".join(lines))
+                self.assertNotIn("$2.000", "\n".join(lines))
                 self.assertFalse((self.terminal.home / ".cache/agent-statusline/monthly-spend").exists())
 
     def test_utc_month_and_unterminated_usage_record(self):
@@ -321,7 +323,7 @@ class RendererTests(unittest.TestCase):
                     usage = self.terminal.render(renderer, {}, XDG_CACHE_HOME=str(cache),
                                                  TZ="America/Los_Angeles")[2]
                     if total is None:
-                        self.assertNotIn("May", usage)
+                        self.assertIn("$?.??? (1 bad lines)", usage)
                     else:
                         self.assertIn("May", usage)
                         self.assertIn(total, usage)
@@ -515,7 +517,9 @@ class RendererTests(unittest.TestCase):
         self.assertIn("$5.000", self.terminal.render(RENDERERS[1], {})[2])
         self.terminal.set_time(NOW + 60)
         for renderer in RENDERERS:
-            self.assertNotIn("May", "\n".join(self.terminal.render(renderer, {})))
+            out = "\n".join(self.terminal.render(renderer, {}))
+            self.assertNotIn("$5.000", out)
+            self.assertIn("$?.???", out)
 
     def test_fractional_first_reset_keeps_later_fields(self):
         payload = {
