@@ -9,8 +9,8 @@ jobs:
         os: [ubuntu-latest, macos-latest]
         python: ['3.12']
         include:
-          # setup-python has no arm64 macOS build of 3.8.
-          - os: ubuntu-latest
+          # setup-python provides Python 3.8 for Ubuntu 24.04 x64.
+          - os: ubuntu-24.04
             python: '3.8'
     runs-on: ${{ matrix.os }}
     steps:
