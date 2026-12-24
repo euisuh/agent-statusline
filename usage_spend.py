@@ -2,6 +2,7 @@
 import calendar
 import fcntl
 import hashlib
+import html
 from collections import defaultdict
 from datetime import date, datetime, timezone
 from decimal import Decimal
@@ -12,6 +13,7 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+import re
 import tempfile
 import time
 
@@ -26,6 +28,8 @@ def utc_month(timestamp):
         return date.fromisoformat(timestamp).isoformat()[:7]
     if timestamp.endswith("Z"):
         timestamp = timestamp[:-1] + "+00:00"
+    # Python 3.8-3.10 fromisoformat only accepts 3 or 6 fractional digits.
+    timestamp = re.sub(r"\.(\d{1,6})\d*", lambda m: "." + m.group(1).ljust(6, "0"), timestamp, count=1)
     value = datetime.fromisoformat(timestamp)
     if value.tzinfo is not None:
         value = value.astimezone(timezone.utc)
@@ -46,6 +50,18 @@ def scan(log, size, offset, month, consume, include_partial=False):
     """Process a fixed byte range and return its last complete line offset."""
     log.seek(offset)
     malformed = 0
+    # A bad line has no month of its own: charge it to the nearest valid record's month,
+    # so an old bad line cannot blank later months. Unresolved ones count (conservative).
+    pending = 0
+    last_month = None
+
+    def bad(count):
+        nonlocal pending, malformed
+        if last_month is None:
+            pending += count
+        elif last_month == month:
+            malformed += count
+
     while offset < size:
         line = log.readline(min(size - offset, MAX_RECORD + 1))
         if not line:
@@ -60,7 +76,7 @@ def scan(log, size, offset, month, consume, include_partial=False):
             if not line.endswith(b"\n"):
                 break
             offset = end
-            malformed += 1
+            bad(1)
             continue
         complete = line.endswith(b"\n")
         if not complete and not include_partial:
@@ -71,20 +87,24 @@ def scan(log, size, offset, month, consume, include_partial=False):
                 if not isinstance(record, dict):
                     raise ValueError("Expected an object")
             except (ValueError, ArithmeticError, RecursionError):
-                malformed += int(complete)
+                bad(int(complete))
             else:
                 try:
                     record_month = utc_month(record.get("timestamp"))
                 except (ValueError, OverflowError):
                     # A priced record with an unusable timestamp must not vanish silently.
                     record_month = None
-                    malformed += int(complete and record_cost(record) > 0)
+                    bad(int(complete and record_cost(record) > 0))
+                if record_month is not None:
+                    last_month = record_month
+                    malformed += pending * (record_month == month)
+                    pending = 0
                 if record_month == month:
                     consume(record, record_cost(record))
         if not complete:
             break
         offset += len(line)
-    return offset, malformed
+    return offset, malformed + pending
 
 
 def open_log(path):
@@ -269,7 +289,21 @@ def pr_numbers():
         return {}
 
 
-def report(path, month, today, as_json=False, by_pr=False):
+def html_report(data):
+    esc = html.escape
+    rows = "".join(
+        f"<h2>{esc(field.capitalize())}</h2><table>" + "".join(
+            f"<tr><td>{esc(r['label'] or '(untagged)')}</td><td class=n>${Decimal(r['cost']):.3f}</td></tr>"
+            for r in data[field]) + "</table>" for field in ("project", "branch", "model") if data[field])
+    pace = f"<p>Month-end pace ${Decimal(data['month_end_pace']):.3f}</p>" if data["month_end_pace"] else ""
+    skipped = f"<p>Skipped {data['skipped']} malformed line(s).</p>" if data["skipped"] else ""
+    return ("<!doctype html><meta charset=utf-8><title>Spend " + esc(data["month"]) + "</title>"
+            "<style>body{font:16px system-ui;max-width:40em;margin:2em auto;padding:0 1em}"
+            "td{padding:.2em 1em .2em 0}.n{text-align:right;font-variant-numeric:tabular-nums}</style>"
+            f"<h1>{esc(data['month'])} UTC spend ${Decimal(data['total']):.3f}</h1>{pace}{rows}{skipped}")
+
+
+def report(path, month, today, as_json=False, by_pr=False, as_html=False):
     groups = {field: defaultdict(Decimal) for field in ("project", "branch", "model")}
     total = Decimal(0)
     pr_sessions = defaultdict(set)
@@ -305,14 +339,15 @@ def report(path, month, today, as_json=False, by_pr=False):
             if not rows:
                 print("  No logged branches match a pull request (is gh installed and signed in?).")
         return
-    if as_json:
-        print(json.dumps({
+    if as_json or as_html:
+        data = ({
             "month": month, "total": str(total), "skipped": bad,
             "daily_average": str(total / elapsed) if elapsed else None,
             "month_end_pace": str(total * days / elapsed) if 0 < elapsed < days else None,
             **{field: [{"label": label, "cost": str(cost)} for label, cost in
                        sorted(amounts.items(), key=lambda item: (-item[1], item[0] or ""))]
-               for field, amounts in groups.items()}}))
+               for field, amounts in groups.items()}})
+        print(json.dumps(data) if as_json else html_report(data))
         return
     print(f"{month} UTC spend  ${total:.3f}")
     if elapsed:
@@ -378,6 +413,10 @@ def log_usage(path, state_dir, now, branch, payload):
             # that restart above half are lost.
             reset = duration < last_duration / 2 and cost < last / 2
             if not reset and (duration < last_duration or (duration == last_duration and cost < last)):
+                return
+            if not reset and cost < last:
+                # Moderate cost drop with rising duration: new baseline, nothing to log.
+                write_json(state, [str(cost), duration])
                 return
         delta = Decimal(cost) - (last if last <= cost else 0)
         state_data = [str(cost), duration]
@@ -468,7 +507,7 @@ def main():
                 print(json.dumps(result))
         else:
             report(path, month, datetime.fromtimestamp(int(args[0]), timezone.utc).date(),
-                   "--json" in args[1:], "--by-pr" in args[1:])
+                   "--json" in args[1:], "--by-pr" in args[1:], "--html" in args[1:])
     except (OSError, ValueError, OverflowError):
         if mode == "--budget-guard":
             return 0

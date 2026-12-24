@@ -208,7 +208,7 @@ Date-only values and timestamps without an offset are interpreted as UTC.
 A malformed final line without a newline is treated as an append in
 progress. Other malformed records, including records over 1 MiB and
 records with a cost but a missing or unparseable timestamp, replace
-the monthly total with `$?.??? (N bad lines)` on the next scan. Dollar amounts use a decimal point regardless
+the monthly total of the month they belong to (the nearest valid record's month) with `$?.??? (N bad lines)` on the next scan. Dollar amounts use a decimal point regardless
 of locale.
 
 If the log ends without a newline, the built-in logger writes one before its
@@ -216,7 +216,8 @@ next record, so the fragment becomes one counted malformed line and logging
 continues. It uses Claude's elapsed session duration to discard out-of-order
 snapshots. When both duration and cost fall below half of the stored values
 (a resumed session reusing its `session_id`), it treats them as a counter
-reset and logs the new spend. Older payloads without duration retain the
+reset and logs the new spend. A smaller cost drop with rising duration only
+lowers the stored baseline and logs nothing. Older payloads without duration retain the
 counter-reset behavior. Session state expires after 30 days of
 inactivity. An interruption after saving state can omit one delta.
 
@@ -307,6 +308,9 @@ Usage log writers can attach string fields named `project`, `branch`, and
 `model` to each record for spend breakdowns. Existing records count toward
 the totals and appear under **(untagged)** where a field is absent. The
 report skips malformed complete lines and shows their count.
+Add `--html` (`--report --html > spend.html`) for a self-contained offline page with the
+same totals, pace and breakdowns; labels are HTML-escaped.
+
 Add `--by-pr` (`--report 2033-05 --by-pr`) to match logged branches to pull
 requests with `gh pr list` and print cost and session count per PR. Branches
 with no PR are omitted; it needs `gh` signed in.

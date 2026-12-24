@@ -93,7 +93,10 @@ if [ "${1:-}" = --doctor ]; then
         guard_check=("${BASH_REMATCH[1]}" --project "$guard_project")
       fi
       # The helper owns the rules, so doctor cannot drift from what the guard accepts.
-      if [[ -f "$USAGE_HELPER" ]] && python3 -I "$USAGE_HELPER" --check-guard-args "${guard_check[@]}" 2>/dev/null; then
+      if ! command -v python3 >/dev/null 2>&1; then
+        echo "Budget guard: python3 not found; the guard allows every tool call"
+        status=1
+      elif [[ -f "$USAGE_HELPER" ]] && python3 -I "$USAGE_HELPER" --check-guard-args "${guard_check[@]}" 2>/dev/null; then
         echo "Budget guard: ok ($guard_args)"
       else
         echo "Budget guard: invalid arguments in settings.json ($guard_args); a bad command allows every tool call"
@@ -195,12 +198,16 @@ fi
 if [[ "${1:-}" = --report ]]; then
   shift
   report_flags=()
-  while [[ "${!#:-}" = --json || "${!#:-}" = --by-pr ]]; do
-    report_flags+=("${!#}")
-    set -- "${@:1:$#-1}"
+  report_month=()
+  for arg in "$@"; do
+    case $arg in
+      --json|--by-pr|--html) report_flags+=("$arg") ;;
+      *) report_month+=("$arg") ;;
+    esac
   done
+  set -- ${report_month[@]+"${report_month[@]}"}
   if [[ $# -gt 1 || ( $# = 1 && ! "$1" =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ ) ]]; then
-    echo 'Usage: --report [YYYY-MM] [--by-pr] [--json]' >&2
+    echo 'Usage: --report [YYYY-MM] [--by-pr] [--json] [--html]' >&2
     exit 1
   fi
   if [[ ! -f "$USAGE_HELPER" || ! -r "$USAGE_HELPER" ]]; then

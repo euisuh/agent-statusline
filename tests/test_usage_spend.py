@@ -158,6 +158,35 @@ class LoggerTests(unittest.TestCase):
                     {"session_id": "a", "cost": {"total_cost_usd": cost, "total_duration_ms": duration}}))
             self.assertEqual(sum(json.loads(line)["costUSD"] for line in path.read_text().splitlines()), 9)
 
+    def test_moderate_cost_drop_is_not_logged_again(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "cache"
+            path = Path(directory) / "usage.jsonl"
+            for cost, duration in ((10, 1000), (8, 1200)):
+                usage_spend.log_usage(path, cache, 1_900_000_000, "", json.dumps(
+                    {"session_id": "a", "cost": {"total_cost_usd": cost, "total_duration_ms": duration}}))
+            self.assertEqual(sum(json.loads(line)["costUSD"] for line in path.read_text().splitlines()), 10)
+
+    def test_old_bad_line_does_not_blank_later_month(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "cache"
+            path = Path(directory) / "usage.jsonl"
+            path.write_text('{"timestamp":"2030-01-02","costUSD":1}\n{bad\n{"timestamp":"2030-12-02","costUSD":4}\n')
+            dec = usage_spend.totals(path, cache, "2030-12", 100, name="display-spend", tail=True)
+            self.assertEqual((dec[0], dec[2]), (4, 0))
+            jan = usage_spend.totals(path, cache, "2030-01", 100, name="display-spend-jan", tail=True)
+            self.assertEqual(jan[2], 1)
+
+    def test_html_report_escapes_labels(self):
+        out = usage_spend.html_report({"month": "2030-03", "total": "5", "skipped": 0, "month_end_pace": None,
+                                       "project": [{"label": "<script>", "cost": "5"}], "branch": [], "model": []})
+        self.assertIn("&lt;script&gt;", out)
+        self.assertNotIn("<script>", out)
+
+    def test_odd_fraction_digits_are_priced(self):
+        for stamp in ("2030-03-01T00:00:00.12Z", "2030-03-01T00:00:00.1234567Z"):
+            self.assertEqual(usage_spend.utc_month(stamp), "2030-03")
+
     def test_guard_args_use_budget_rules(self):
         for args, ok in ((["50"], True), (["50", "--project", "x=20"], True),
                          (["50", "--project", "x=0"], False), (["50", "--project", "x=1234567890123"], False),

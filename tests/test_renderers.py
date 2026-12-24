@@ -426,6 +426,13 @@ class RendererTests(unittest.TestCase):
             self.assertIn("x?", lines[0])
             self.assertLess(len(lines[0]), 600)
 
+    def test_report_flags_in_any_order(self):
+        self.terminal.write_usage(f'{{"timestamp":"{MONTH}-01","costUSD":2}}\n')
+        for args in (("--report", "--json", MONTH), ("--report", MONTH, "--json"), ("--report", "--json"), ("--report", "--html", MONTH)):
+            with self.subTest(args=args):
+                out = self.terminal.usage_command(*args)
+                json.loads(out) if "--json" in args else self.assertIn("<!doctype html>", out)
+
     def test_usage_report_attributes_and_escapes_labels(self):
         self.terminal.write_usage(
             f'{{"timestamp":"{MONTH}-01","costUSD":2,"project":"demo","branch":"main","model":"A"}}\n'
